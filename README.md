@@ -9,17 +9,155 @@ Onlinedienst gesendet.
 Im Verzeichnis dieses Skripts ausführen:
 
 ```powershell
-.\Find-SensitiveData.ps1 -Path 'C:\Daten' -Verbose |
-    Format-Table -AutoSize
+.\Find-SensitiveData.ps1 -Path 'C:\Daten'
 ```
 
-Die Suche umfasst auch versteckte Dateien und Unterverzeichnisse. Fundstellen
-werden als Objekte mit `Path`, `Line`, `Type` und `Value` ausgegeben.
+**Ohne `Format-Table` aufrufen:** Jeder Fund erscheint sofort als lesbarer
+Block mit vollständigem Pfad, Zeilennummer, Fundtyp und Ausschnitt.
+Anschließend folgen Zusammenfassung und Berichtspfade. Beispiel:
+
+```text
+[Fund 1] Moegliche sensible Daten
+Fundstelle: C:\Daten\Anmeldung\Script.mts
+Zeile:      352
+Typ:        Credential-Zuweisung
+Ausschnitt: ... PWD = "[MASKIERT]" ...
+```
+
+Werte bleiben standardmäßig maskiert. Der maskierte Ausschnitt zeigt nur
+den erkannten Ausdruck, keine unbekannten Nachbarwerte oder XML-Attribute.
+Mit `-ShowSecrets` wird zusätzlich ein begrenzter Ausschnitt der tatsächlichen
+Zeile einschließlich umgebender Inhalte angezeigt. Ausschnitte sind auf
+maximal 212 Zeichen begrenzt; längere Werte stehen im Klartextmodus weiterhin
+vollständig in der CSV-Spalte `Value`.
+
+## Zusammenfassung und Berichte
+
+Die Abschlussübersicht enthält:
+
+- Status, Suchverzeichnis, Beginn, Ende und Laufzeit.
+- Ermittelte Dateien sowie getrennte Zahlen für ausgewertete, teilweise
+  ausgewertete, nicht ausgewertete und fehlerhafte Dateien. Nach Abbruch
+  werden noch nicht bearbeitete Dateien separat gezählt.
+- Dateien mit Fundstellen, Gesamtzahl der Verdachtsstellen und Aufteilung
+  nach Fundtyp.
+- Ausgewertete Texteinheiten einschließlich Dokument-/Archivteilen.
+- Ausgeschlossene Verzeichnisse und eine Liste nicht geprüfter bzw.
+  ausgeschlossener Inhalte mit vollständigem Pfad und Grund.
+
+Die Dateizähler beziehen sich auf die äußeren Dateien: Ein ZIP mit vielen
+Treffern zählt einmal als Datei mit Fundstellen. Sind Teile nicht auswertbar,
+zählt die äußere Datei als teilweise ausgewertet. Binäre Inhalte, etwa Bilder
+in Office-Dateien, werden dabei ausdrücklich als nicht geprüft erfasst.
+„Ausgewertet“ bedeutet nur, dass die unterstützten Textinhalte mit den
+konfigurierten Mustern geprüft wurden, nicht dass die Datei garantiert
+keine Geheimnisse enthält.
+
+Pro Lauf entstehen automatisch zwei Dateien in einem eigenen, mit Zeitstempel
+und zufälliger Kennung benannten Unterverzeichnis:
+
+- `scan.txt`: Alle konkreten Fundstellen; Zusammenfassung und Prüfprobleme
+  stehen am Ende.
+- `findings.csv`: Fundstellen für Excel und Weiterverarbeitung; mit
+  Spaltenüberschriften auch bei null Treffern.
+
+Standardziel ist `<Dokumente>\Find-SensitiveData-Reports`. Liegt dieses Ziel
+im Suchbaum, wird stattdessen `%LOCALAPPDATA%\Find-SensitiveData\Reports`
+verwendet. Auch dieses Ziel muss außerhalb des Suchbaums liegen. Andernfalls
+ist ein explizites Ziel oder `-NoReport` erforderlich. Ein eigener Zielordner
+wird bei Bedarf erstellt:
+
+```powershell
+.\Find-SensitiveData.ps1 -Path 'C:\Daten' -ReportDirectory 'D:\Scan-Berichte'
+```
+
+**Der Berichtsordner muss außerhalb des Suchverzeichnisses liegen.**
+Jedes Lauf-Unterverzeichnis erhält explizite Zugriffsrechte für das aktuelle
+Benutzerkonto. Die Rechte eines bestehenden Basisordners werden nicht verändert.
+TXT und CSV verwenden UTF-8 mit BOM; das CSV-Trennzeichen folgt der aktuellen
+Windows-Kultureinstellung. Formelartige CSV-Felder werden mit einem Apostroph
+entschärft, damit Excel sie nicht als Formel ausführt. Objektwerte und
+TXT-Klartext bleiben unverändert.
+
+Die Berichte werden bereits beim Start angelegt und während des Scans
+fortgeschrieben. TXT beginnt mit einem Hinweis auf den noch unvollständigen
+Lauf; maßgeblich ist der Abschlussstatus in der Zusammenfassung am Ende.
+CSV-Daten werden in Gruppen von höchstens 128 Fundstellen konvertiert.
+Spätestens bei der nächsten Schreib-/Fortschrittsprüfung nach einer Sekunde
+werden ausstehende Daten an das Dateisystem übergeben. Lang laufende
+Konverteraufrufe und einzelne sehr lange Zeilen können diese Prüfung verzögern.
+
+`-NoReport` deaktiviert die Dateierstellung. Es darf nicht mit
+`-ReportDirectory` kombiniert werden. Befunde werden im Skript nicht mehr
+für den gesamten Lauf gesammelt: Ohne Berichte bleiben nur Zähler, mit
+Berichten höchstens ein begrenzter Befundpuffer. Die Dateiliste und die
+Liste der Prüfprobleme liegen weiterhin im Speicher; auch eine aufrufende
+Pipeline kann Objekte selbst sammeln.
+Bei einem regulär abgefangenen Fehler oder vorzeitigem Pipeline-Ende werden
+nach Möglichkeit Restpuffer und Abschlussstatus gespeichert. Bei erzwungenem
+Prozessende können die zuletzt gepufferten Funde und die Zusammenfassung
+fehlen; bereits geschriebene Teilberichte bleiben erhalten. Stromausfall oder
+Speicherfehler können weitere Datenverluste verursachen. Fehler beim Speichern
+werden ausdrücklich gemeldet und brechen den Scan ab; unvollständige
+Berichtsdateien können verbleiben.
+
+## Fortschritt und Objektmodus
+
+Die Fortschrittsanzeige erscheint automatisch: Zunächst werden die Dateien
+ermittelt, anschließend zeigt sie den prozentualen Fortschritt, die Anzahl
+bearbeiteter Dateien, die aktuelle Datei bzw. den Archiveintrag und die Zahl
+der bisherigen Fundstellen. Die Dateiliste wird dafür vorab im Speicher
+gesammelt. Archivteile zählen zur jeweiligen äußeren Datei. 100 % bedeutet,
+dass die ermittelten Dateien abgearbeitet wurden; Warnungen und Lesefehler
+bleiben zu beachten. Die Anzeige wird auch bei vorzeitigem Ende geschlossen
+und verändert die Fundstellen in der Pipeline bzw. im CSV-Export nicht.
+Mit der PowerShell-Einstellung `$ProgressPreference = 'SilentlyContinue'`
+lässt sie sich deaktivieren.
+
+Die Suche umfasst auch versteckte Dateien und Unterverzeichnisse.
+Mit **`-AsObject`** steht die bisherige Pipeline-Ausgabe weiterhin zur
+Verfügung, ohne die lesbaren Konsolenblöcke und die Konsolenzusammenfassung:
+
+```powershell
+.\Find-SensitiveData.ps1 -Path 'C:\Daten' -AsObject -NoReport |
+    Select-Object Path, Line, Type, Value, Context, LineKind
+```
+
+Objekte und automatische CSV-Berichte enthalten `Path`, `Line`, `Type`,
+`Value`, `Context` und `LineKind` (`Text` oder `Extracted`).
+Auch im Objektmodus werden Berichte gespeichert, sofern `-NoReport` fehlt;
+deren Pfade sind dann mit `-Verbose` sichtbar.
 Werte sind standardmäßig vollständig maskiert. Erkannt werden typische
 Zuweisungen von Passwörtern, Benutzernamen, Secrets und API-Keys, einzeilige
 XML-Credentials, Basic-/Bearer-Header, private Schlüsselmarkierungen,
 ausgewählte AWS-/GitHub-/Slack-Tokenformate, JWTs und Zugangsdaten in URLs.
 Mit `-IncludeEmailAddresses` werden zusätzlich E-Mail-Adressen gemeldet.
+
+Alle Dateien werden zunächst unabhängig von ihrer Endung auf lesbaren
+Textinhalt geprüft. Das gilt beispielsweise für `.mts`, unbekannte Endungen
+und Dateien ohne Endung, ebenso für reine Textdateien mit einer irreführenden
+Endung wie `.pdf`, `.docx` oder `.rar`. Es gibt keine Textdatei-Endungsliste.
+Diese Prüfung gilt auch für Dateien innerhalb von Archiven; bestehende
+Größenlimits, Verzeichnisausschlüsse und Kodierungsgrenzen bleiben erhalten.
+
+Für die Leserwahl werden zunächst höchstens 4096 Bytes geprüft. Erkennbare
+Binärdateien müssen dadurch nicht mehr vollständig eingelesen werden.
+Textdateien werden zeilenweise gelesen, äußere ZIP-/Office-XML-Dateien direkt
+aus dem Dateistream. Archivteile und Konverterausgaben können weiterhin
+begrenzt im Speicher liegen; das Größenlimit ist kein RAM-Gesamtlimit.
+
+UTF-8 sowie UTF-16/UTF-32 mit BOM werden ohne stilles Ersetzen ungültiger
+Zeichen gelesen. Bei Text ohne BOM wird UTF-8 zunächst blockweise validiert
+und der Stream anschließend für die zeilenweise Suche zurückgesetzt.
+Das benötigt einen zusätzlichen Lesedurchlauf, verhindert aber doppelte oder
+widersprüchliche Funde bei einem erst spät erkannten Kodierungswechsel.
+Ist der Inhalt kein gültiges UTF-8, wird Windows-1252 **als Annahme** verwendet:
+Eine Warnung und ein `Notice` im Bericht machen dies ausdrücklich sichtbar.
+Diese Annahme ist keine zuverlässige Erkennung aller historischen Kodierungen.
+Der Lauf endet dann mit Einschränkungen; allein der Kodierungshinweis zählt
+jedoch nicht als Lesefehler oder als teilweise ausgewertete Datei.
+Ungültige Inhalte mit UTF-BOM und ungültige UTF-8-Konverterausgaben erzeugen
+einen Lesefehler statt verfälschter Klartextwerte.
 
 ## Dokumente und Archive
 
@@ -36,7 +174,9 @@ Mit `-IncludeEmailAddresses` werden zusätzlich E-Mail-Adressen gemeldet.
 | PDF | Poppler- oder Xpdf-kompatibles `pdftotext.exe` im `PATH`; nur vorhandene Textebene, kein OCR |
 | 7z, RAR, TAR, GZ/GZIP, BZ2/BZIP2, XZ, TGZ, TBZ/TBZ2, TXZ, CAB, ARJ, LZMA, Z, ISO | `7z.exe`, `7zz.exe` oder `7za.exe`; das konkrete Format muss vom gefundenen Programm unterstützt werden |
 
-Die Auswahl der Dokument-/Archivleser erfolgt anhand der Dateiendung.
+Erkannte Binärsignaturen und tatsächliche PDF-/RTF-Dateien mit passender
+Endung werden nicht als Klartext behandelt. Für die anschließende
+Dokument-/Archivauswertung wird der Leser weiterhin anhand der Endung gewählt.
 7-Zip wird zuerst unter `Program Files\7-Zip` und anschließend im `PATH`
 gesucht. `7za.exe` unterstützt weniger Formate als das vollständige 7-Zip.
 Fehlende Programme, Konverterfehler und verschlüsselte oder anderweitig nicht
@@ -84,15 +224,22 @@ Makroausführung gelesen; XML-DTDs und externe XML-Entitäten sind deaktiviert.
 
 ## Klartext und Export
 
-Klartextausgabe und CSV-Export nur bei Bedarf aktivieren:
+Klartextausgabe nur bei Bedarf aktivieren; sie betrifft Konsole **und**
+automatische Berichte:
 
 ```powershell
-.\Find-SensitiveData.ps1 -Path 'C:\Daten' -ShowSecrets |
+.\Find-SensitiveData.ps1 -Path 'C:\Daten' -ShowSecrets
+```
+
+Für einen eigenen Pipeline-Export explizit den Objektmodus verwenden:
+
+```powershell
+.\Find-SensitiveData.ps1 -Path 'C:\Daten' -AsObject -NoReport |
     Export-Csv -LiteralPath 'C:\Berichte\fundstellen.csv' -NoTypeInformation -Encoding UTF8
 ```
 
-Das Berichtsverzeichnis muss bereits existieren und sollte außerhalb des
-Suchverzeichnisses liegen. Klartextberichte, Konsolenausgaben und Transkripte
+Bei diesem eigenen Export muss das Zielverzeichnis bereits existieren.
+Klartextberichte, Konsolenausgaben und Transkripte
 enthalten möglicherweise Zugangsdaten: Zugriff beschränken, nicht in Git
 aufnehmen und nicht ungeschützt weitergeben. Auch Pfade können sensibel sein.
 
@@ -113,8 +260,10 @@ Grenzen und Filter:
 - Pro externem Programmaufruf gelten maximal 60 Sekunden
   (`-ToolTimeoutSeconds`). Das ist kein Zeitlimit für den gesamten Suchlauf.
 - Binärdateien mit Nullbytes in der Anfangsprobe werden übersprungen.
-  UTF-8 sowie UTF-16/UTF-32 mit BOM werden unterstützt; andere Kodierungen
-  werden nur eingeschränkt erkannt, UTF-16 ohne BOM häufig als binär gewertet.
+  UTF-8 sowie UTF-16/UTF-32 mit BOM werden unterstützt; bei ungültigem UTF-8
+  ohne BOM wird Windows-1252 mit Warnung angenommen. Andere Kodierungen
+  können falsch interpretiert werden, UTF-16 ohne BOM wird häufig als binär
+  gewertet.
 - Verschlüsselte Inhalte, Bildtexte und über mehrere Zeilen verteilte
   Zuweisungen werden nicht erkannt. Defekte oder nicht unterstützte Formate
   werden nicht repariert.

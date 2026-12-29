@@ -132,7 +132,7 @@ function Test-LegacyOffice {
     $file = Join-Path $Directory ("legacy$extension")
     if (-not $CreateOnly) {
         & {
-            . $scanner -Path $Directory
+            . $scanner -Path $Directory -AsObject -NoReport
             $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             $ToolTimeoutSeconds = 30
             $null = Invoke-LocalProgram $shell @(
@@ -145,7 +145,7 @@ function Test-LegacyOffice {
             [DateTime]::UtcNow -lt $deadline) {
             Start-Sleep -Milliseconds 200
         }
-        $found = @(& $scanner -Path $Directory -ShowSecrets)
+        $found = @(& $scanner -Path $Directory -ShowSecrets -AsObject -NoReport)
         Assert-True (@($found | Where-Object Value -eq "synthetic-legacy-$Kind").Count -eq 1) "Legacy Office extraction failed: $Kind"
         [System.IO.File]::Delete($file)
         Write-Output "Office integration passed: $Kind"
@@ -209,12 +209,30 @@ $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToStr
 [void][System.IO.Directory]::CreateDirectory($testRoot)
 
 try {
+    Add-Type @'
+using System;
+using System.IO;
+public class ScannerCountingStream : MemoryStream {
+    public long BytesRead;
+    public ScannerCountingStream(byte[] bytes) : base(bytes, false) {}
+    public override int Read(byte[] buffer, int offset, int count) {
+        int read = base.Read(buffer, offset, count);
+        BytesRead += read;
+        return read;
+    }
+}
+public class ScannerFailingReportStream : MemoryStream {
+    public override void Write(byte[] buffer, int offset, int count) {
+        throw new IOException("Synthetic report write failure.");
+    }
+}
+'@
     $nested = Join-Path $testRoot 'nested'
     [void][System.IO.Directory]::CreateDirectory($nested)
     $fixture = @'
 password = "synthetic secret with spaces"
 {"api_key": "synthetic-api-key", "username": "synthetic-user"}
-<Password>synthetic-xml-secret</Password>
+<Password hint="synthetic-private-attribute">synthetic-xml-secret</Password>
 Authorization: Bearer synthetic.bearer.token
 -----BEGIN PRIVATE KEY-----
 https://synthetic-user:synthetic-url-secret@example.invalid/
@@ -234,20 +252,21 @@ password =
     [void][System.IO.Directory]::CreateDirectory($excluded)
     [System.IO.File]::WriteAllText((Join-Path $excluded 'config'), 'password=excluded-secret')
 
-    $masked = @(& $scanner -Path $testRoot)
+    $masked = @(& $scanner -Path $testRoot -AsObject -NoReport)
     Assert-True ($masked.Count -eq 8) 'Unexpected default finding count.'
     Assert-True (@($masked | Where-Object Value -ne '[MASKIERT]').Count -eq 0) 'Default output exposes a value.'
     Assert-True (@($masked | Where-Object { $_.Path -eq $fixturePath -and $_.Line -eq 2 }).Count -eq 2) 'Multiple matches on one line not reported.'
     Assert-True (@($masked | Where-Object Type -eq 'E-Mail-Adresse').Count -eq 0) 'Email scanning should be opt-in.'
+    Assert-True (@($masked | Where-Object { $_.Context.Contains('synthetic-private-attribute') }).Count -eq 0) 'Masked XML context exposes unrelated attribute values.'
 
-    $clear = @(& $scanner -Path $testRoot -ShowSecrets -IncludeEmailAddresses)
+    $clear = @(& $scanner -Path $testRoot -ShowSecrets -IncludeEmailAddresses -AsObject -NoReport)
     Assert-True (@($clear | Where-Object Value -eq 'synthetic secret with spaces').Count -eq 1) 'Quoted password not preserved.'
     Assert-True (@($clear | Where-Object Value -eq 'synthetic-xml-secret').Count -eq 1) 'XML password not detected.'
     Assert-True (@($clear | Where-Object Value -eq 'synthetic-unicode-secret').Count -eq 1) 'UTF-16 BOM not handled.'
     Assert-True (@($clear | Where-Object Value -eq 'person@example.invalid').Count -eq 1) 'Email address not detected.'
     Assert-True (@($clear | Where-Object Value -eq 'synthetic-user:synthetic-url-secret').Count -eq 1) 'URL credentials not detected.'
 
-    $allDirectories = @(& $scanner -Path $testRoot -ExcludeDirectory @() -ShowSecrets)
+    $allDirectories = @(& $scanner -Path $testRoot -ExcludeDirectory @() -ShowSecrets -AsObject -NoReport)
     Assert-True (@($allDirectories | Where-Object Value -eq 'excluded-secret').Count -eq 1) 'Directory exclusion cannot be disabled.'
 
     $tokensPath = Join-Path $testRoot 'tokens.txt'
@@ -256,23 +275,131 @@ password =
         ('AKIA' + ('A' * 16)),
         'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.c3ludGhldGlj'
     ))
-    $tokens = @(& $scanner -Path $testRoot | Where-Object Path -eq $tokensPath)
+    $tokens = @(& $scanner -Path $testRoot -AsObject -NoReport | Where-Object Path -eq $tokensPath)
     Assert-True ($tokens.Count -eq 3) 'Standalone token formats not detected.'
 
     $largePath = Join-Path $testRoot 'large.txt'
     [System.IO.File]::WriteAllText($largePath, ('a' * (1MB + 1)))
     $sizeWarnings = @()
-    $null = & $scanner -Path $testRoot -MaxFileSizeMB 1 -WarningVariable sizeWarnings -WarningAction SilentlyContinue
+    $null = & $scanner -Path $testRoot -AsObject -NoReport -MaxFileSizeMB 1 -WarningVariable sizeWarnings -WarningAction SilentlyContinue
     Assert-True ($sizeWarnings.Count -eq 1) 'Oversized file was not reported.'
 
     $invalidRejected = $false
     try {
-        $null = & $scanner -Path $fixturePath
+        $null = & $scanner -Path $fixturePath -AsObject -NoReport
     }
     catch {
         $invalidRejected = $true
     }
     Assert-True $invalidRejected 'A file was accepted as the search root.'
+
+    $readableRoot = Join-Path $testRoot 'readable'
+    [void][System.IO.Directory]::CreateDirectory($readableRoot)
+    $readableFiles = @{
+        'Script.mts' = 'synthetic-mts'
+        'without-extension' = 'synthetic-extensionless'
+        'plain-text.pdf' = 'synthetic-pdf-extension'
+        'plain-text.docx' = 'synthetic-office-extension'
+        'plain-text.rar' = 'synthetic-archive-extension'
+    }
+    foreach ($name in $readableFiles.Keys) {
+        [System.IO.File]::WriteAllText(
+            (Join-Path $readableRoot $name), "password=$($readableFiles[$name])",
+            [System.Text.UTF8Encoding]::new($true)
+        )
+    }
+    $readableFindings = @(& $scanner -Path $readableRoot -ShowSecrets -AsObject -NoReport -ErrorAction SilentlyContinue)
+    foreach ($expected in $readableFiles.Values) {
+        Assert-True (@($readableFindings | Where-Object Value -eq $expected).Count -eq 1) "Readable text was not scanned independently of its extension: $expected"
+    }
+    $readableMasked = @(& $scanner -Path $readableRoot -AsObject -NoReport)
+    Assert-True ($readableMasked.Count -eq $readableFiles.Count -and
+        @($readableMasked | Where-Object Value -ne '[MASKIERT]').Count -eq 0) 'Extension-independent text scan did not preserve masking.'
+
+    $encodingRoot = Join-Path $testRoot 'encodings'
+    [void][System.IO.Directory]::CreateDirectory($encodingRoot)
+    $ansiValue = 'synthetic-caf' + [char]0xE9
+    $ansiText = "password=synthetic-before-fallback`n" + ('x' * 70000) + "`npwd=$ansiValue"
+    $ansiBytes = [System.Text.Encoding]::GetEncoding(1252).GetBytes($ansiText)
+    [System.IO.File]::WriteAllBytes((Join-Path $encodingRoot 'ansi.cfg'), $ansiBytes)
+    [System.IO.File]::WriteAllBytes((Join-Path $encodingRoot 'ansi.zip'), (New-ZipBytes @{ 'ansi.cfg' = $ansiBytes }))
+    $unicodeValue = 'synthetic-' + [char]::ConvertFromUtf32(0x1F512)
+    $boundaryText = ('x' * 65533) + [char]::ConvertFromUtf32(0x1F512) + "`npassword=$unicodeValue"
+    [System.IO.File]::WriteAllText(
+        (Join-Path $encodingRoot 'boundary.txt'), $boundaryText, [System.Text.UTF8Encoding]::new($false)
+    )
+    $bomEncodings = @{
+        'utf8' = [System.Text.UTF8Encoding]::new($true)
+        'utf16le' = [System.Text.UnicodeEncoding]::new($false, $true)
+        'utf16be' = [System.Text.UnicodeEncoding]::new($true, $true)
+        'utf32le' = [System.Text.UTF32Encoding]::new($false, $true)
+        'utf32be' = [System.Text.UTF32Encoding]::new($true, $true)
+    }
+    foreach ($name in $bomEncodings.Keys) {
+        [System.IO.File]::WriteAllText((Join-Path $encodingRoot "$name.txt"), "pwd=$unicodeValue", $bomEncodings[$name])
+    }
+    [System.IO.File]::WriteAllBytes((Join-Path $encodingRoot 'invalid-bom.txt'), [byte[]]@(0xEF, 0xBB, 0xBF, 0xFF))
+    $encodingWarnings = @()
+    $encodingErrors = @()
+    $encodingOutput = Join-Path $testRoot 'encoding-reports'
+    $encodingFindings = @(& $scanner -Path $encodingRoot -AsObject -ShowSecrets -ReportDirectory $encodingOutput `
+        -WarningVariable encodingWarnings -WarningAction SilentlyContinue -ErrorVariable encodingErrors -ErrorAction SilentlyContinue)
+    Assert-True (@($encodingFindings | Where-Object Value -eq $ansiValue).Count -eq 2 -and
+        @($encodingFindings | Where-Object Value -eq 'synthetic-before-fallback').Count -eq 2) 'Late Windows-1252 fallback lost, duplicated or corrupted findings.'
+    Assert-True (@($encodingFindings | Where-Object Value -eq $unicodeValue).Count -eq 6) 'Unicode BOMs or a multibyte character across the validation buffer boundary failed.'
+    Assert-True ($encodingWarnings.Count -eq 2 -and $encodingErrors.Count -gt 0 -and
+        @($encodingFindings | Where-Object { $_.Value.Contains([char]0xFFFD) }).Count -eq 0) 'Invalid encodings were silently replaced or an invalid BOM was treated as ANSI.'
+    $encodingRun = Get-ChildItem -LiteralPath $encodingOutput -Directory | Select-Object -First 1
+    $encodingReport = [System.IO.File]::ReadAllText((Join-Path $encodingRun.FullName 'scan.txt'))
+    Assert-True ($encodingReport.Contains('Windows-1252 angenommen') -and
+        $encodingReport.Contains('invalid-bom.txt') -and
+        $encodingReport.Contains('Dateien mit Lesefehlern:    1')) 'Encoding assumptions or errors are missing from the report.'
+
+    & {
+        $records = [System.Collections.Generic.List[object]]::new()
+        function Write-Progress {
+            param(
+                [int]$Id, [string]$Activity, [string]$Status,
+                [string]$CurrentOperation, [int]$PercentComplete = -1, [switch]$Completed
+            )
+            $records.Add([pscustomobject]@{
+                Status = $Status
+                Source = $CurrentOperation
+                Percent = $PercentComplete
+                Completed = [bool]$Completed
+            })
+        }
+        $ProgressPreference = 'Continue'
+        $withProgress = @(& $scanner -Path $readableRoot -AsObject -NoReport)
+        $scanRecords = @($records | Where-Object { -not $_.Completed -and $_.Percent -ge 0 })
+        Assert-True (@($records | Where-Object { -not $_.Completed -and $_.Percent -eq -1 }).Count -gt 0) 'File discovery progress not reported.'
+        Assert-True ($scanRecords.Count -ge 2 -and $scanRecords[0].Percent -eq 0 -and
+            $scanRecords[-1].Percent -eq 100) 'Scan progress did not span zero to one hundred percent.'
+        Assert-True (Test-Path -LiteralPath $scanRecords[0].Source -PathType Leaf) 'Progress did not identify the current file.'
+        Assert-True ($scanRecords[-1].Status -like "*$($readableFiles.Count)/$($readableFiles.Count)*" -and
+            $records[$records.Count - 1].Completed) 'Final progress count or completion record is missing.'
+        Assert-True ($withProgress.Count -eq $readableFiles.Count -and
+            @($withProgress | Where-Object Value -ne '[MASKIERT]').Count -eq 0) 'Progress changed the findings pipeline.'
+
+        $records.Clear()
+        $ProgressPreference = 'SilentlyContinue'
+        $withoutProgress = @(& $scanner -Path $readableRoot -AsObject -NoReport)
+        Assert-True ($records.Count -eq 0 -and $withoutProgress.Count -eq $withProgress.Count) 'PowerShell progress preference was not respected.'
+
+        $records.Clear()
+        $ProgressPreference = 'Continue'
+        $emptyProgressRoot = Join-Path $testRoot 'progress-empty'
+        [void][System.IO.Directory]::CreateDirectory($emptyProgressRoot)
+        $emptyFindings = @(& $scanner -Path $emptyProgressRoot -AsObject -NoReport)
+        Assert-True ($emptyFindings.Count -eq 0 -and
+            @($records | Where-Object Percent -eq 100).Count -gt 0 -and
+            $records[$records.Count - 1].Completed) 'Empty-directory progress did not complete cleanly.'
+
+        $records.Clear()
+        $firstFinding = @(& $scanner -Path $readableRoot -AsObject -NoReport | Select-Object -First 1)
+        Assert-True ($firstFinding.Count -eq 1 -and $records.Count -gt 0 -and
+            $records[$records.Count - 1].Completed) 'Progress was not cleared after the pipeline stopped early.'
+    }
 
     $formats = Join-Path $testRoot 'formats'
     [void][System.IO.Directory]::CreateDirectory($formats)
@@ -294,24 +421,27 @@ password =
         '../outside.txt' = 'pwd=synthetic-virtual-path'
         '.git/ignored.txt' = 'pwd=synthetic-excluded-archive'
         'nested.zip' = (New-ZipBytes @{ 'config.ini' = 'pwd=synthetic-nested-zip' })
+        'plain/Script.mts' = 'pwd=synthetic-archived-mts'
+        'plain/misnamed.pdf' = 'pwd=synthetic-archived-text'
     }))
-    $formatFindings = @(& $scanner -Path $formats -ShowSecrets)
+    $formatFindings = @(& $scanner -Path $formats -ShowSecrets -AsObject -NoReport)
     foreach ($expected in @('synthetic-xlsx', 'synthetic-pptx', 'synthetic-notes',
-        'synthetic-nested-zip', 'synthetic-virtual-path', 'synthetic-header', 'synthetic-docx')) {
+        'synthetic-nested-zip', 'synthetic-virtual-path', 'synthetic-header', 'synthetic-docx',
+        'synthetic-archived-mts', 'synthetic-archived-text')) {
         Assert-True (@($formatFindings | Where-Object Value -eq $expected).Count -gt 0) "Missing format finding: $expected"
     }
     Assert-True (@($formatFindings | Where-Object Value -eq 'synthetic-excluded-archive').Count -eq 0) 'Archive exclusions ignored.'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $testRoot 'outside.txt'))) 'Archive path escaped to disk.'
     Assert-True (@($formatFindings | Where-Object { $_.Path -like '*bundle.zip!nested/document.docx!word/document.xml' }).Count -eq 1) 'Nested finding lost its container path.'
-    $maskedFormats = @(& $scanner -Path $formats)
+    $maskedFormats = @(& $scanner -Path $formats -AsObject -NoReport)
     Assert-True (@($maskedFormats | Where-Object Value -ne '[MASKIERT]').Count -eq 0) 'Extracted content is not masked.'
 
     $depthWarnings = @()
-    $limited = @(& $scanner -Path $formats -MaxArchiveDepth 1 -ShowSecrets -WarningVariable depthWarnings -WarningAction SilentlyContinue)
+    $limited = @(& $scanner -Path $formats -MaxArchiveDepth 1 -ShowSecrets -AsObject -NoReport -WarningVariable depthWarnings -WarningAction SilentlyContinue)
     Assert-True ($depthWarnings.Count -gt 0) 'Missing nesting limit warning.'
     Assert-True (@($limited | Where-Object Value -eq 'synthetic-nested-zip').Count -eq 0) 'Archive nesting limit ignored.'
     $entryErrors = @()
-    $null = & $scanner -Path $formats -MaxArchiveEntries 1 -ErrorAction SilentlyContinue -ErrorVariable entryErrors
+    $null = & $scanner -Path $formats -MaxArchiveEntries 1 -AsObject -NoReport -ErrorAction SilentlyContinue -ErrorVariable entryErrors
     Assert-True ($entryErrors.Count -gt 0) 'Archive entry limit ignored.'
 
     $unsafe = Join-Path $testRoot 'unsafe'
@@ -323,7 +453,7 @@ password =
         'large.txt' = ('a' * (1MB + 1))
     }))
     $unsafeWarnings = @()
-    $null = & $scanner -Path $unsafe -MaxFileSizeMB 1 -WarningVariable unsafeWarnings -WarningAction SilentlyContinue
+    $null = & $scanner -Path $unsafe -AsObject -NoReport -MaxFileSizeMB 1 -WarningVariable unsafeWarnings -WarningAction SilentlyContinue
     Assert-True ($unsafeWarnings.Count -eq 2) 'DTD or expanded entry size limit not enforced.'
     $budgetRoot = Join-Path $testRoot 'budget'
     [void][System.IO.Directory]::CreateDirectory($budgetRoot)
@@ -332,14 +462,14 @@ password =
         'second.txt' = (('b' * 700000) + "`npwd=synthetic-budget-second")
     }))
     $budgetWarnings = @()
-    $budgetFindings = @(& $scanner -Path $budgetRoot -MaxExpandedSizeMB 1 -WarningVariable budgetWarnings -WarningAction SilentlyContinue)
+    $budgetFindings = @(& $scanner -Path $budgetRoot -AsObject -NoReport -MaxExpandedSizeMB 1 -WarningVariable budgetWarnings -WarningAction SilentlyContinue)
     Assert-True ($budgetWarnings.Count -eq 1 -and $budgetFindings.Count -eq 1) 'Cumulative expanded byte limit ignored.'
     [System.IO.File]::Delete((Join-Path $budgetRoot 'budget.zip'))
     $exactText = "pwd=synthetic-exact`n"
     $exactText += 'a' * (1MB - $exactText.Length)
     [System.IO.File]::WriteAllBytes((Join-Path $budgetRoot 'exact.zip'), (New-ZipBytes @{ 'exact.txt' = $exactText }))
     $exactWarnings = @()
-    $exactFindings = @(& $scanner -Path $budgetRoot -MaxFileSizeMB 1 -MaxExpandedSizeMB 1 -MaxArchiveEntries 1 -WarningVariable exactWarnings)
+    $exactFindings = @(& $scanner -Path $budgetRoot -AsObject -NoReport -MaxFileSizeMB 1 -MaxExpandedSizeMB 1 -MaxArchiveEntries 1 -WarningVariable exactWarnings)
     Assert-True ($exactWarnings.Count -eq 0 -and $exactFindings.Count -eq 1) 'Exact size/entry limits should be allowed without an incomplete-scan warning.'
     [System.IO.File]::Delete((Join-Path $budgetRoot 'exact.zip'))
     [System.IO.File]::WriteAllBytes((Join-Path $budgetRoot 'entry-budget.zip'), (New-ZipBytes @{
@@ -347,7 +477,7 @@ password =
         'inner.zip' = (New-ZipBytes @{ 'first.txt' = 'pwd=synthetic-inner-one'; 'second.txt' = 'pwd=synthetic-inner-two' })
     }))
     $entryWarnings = @()
-    $entryFindings = @(& $scanner -Path $budgetRoot -MaxArchiveEntries 3 -ShowSecrets -WarningVariable entryWarnings -WarningAction SilentlyContinue)
+    $entryFindings = @(& $scanner -Path $budgetRoot -AsObject -NoReport -MaxArchiveEntries 3 -ShowSecrets -WarningVariable entryWarnings -WarningAction SilentlyContinue)
     Assert-True ($entryWarnings.Count -eq 1 -and $entryFindings.Count -eq 1 -and $entryFindings[0].Value -eq 'synthetic-outer-budget') 'Nested entry counts did not share the parent budget or stopped eligible siblings.'
 
     $external = Join-Path $testRoot 'external'
@@ -369,26 +499,26 @@ password =
             Assert-True ($LASTEXITCODE -eq 0) "Could not create $format fixture."
         }
         [System.IO.File]::WriteAllBytes((Join-Path $external 'stored.rar'), (New-TestRarBytes))
-        $externalFindings = @(& $scanner -Path $external -ShowSecrets)
+        $externalFindings = @(& $scanner -Path $external -ShowSecrets -AsObject -NoReport)
         Assert-True (@($externalFindings | Where-Object Value -eq 'synthetic-external-archive').Count -eq 3) '7z/tar/gzip extraction failed.'
         Assert-True (@($externalFindings | Where-Object Value -eq 'synthetic-rar').Count -eq 1) 'RAR extraction failed.'
         $specialName = Join-Path $testRoot '@literal name.txt'
         [System.IO.File]::WriteAllText($specialName, 'password=synthetic-at-name')
         $null = & $sevenZip a '-t7z' (Join-Path $external 'special.7z') $specialName '-bd' '-bb0'
         Assert-True ($LASTEXITCODE -eq 0) 'Could not create special-name archive.'
-        $specialFindings = @(& $scanner -Path $external -ShowSecrets)
+        $specialFindings = @(& $scanner -Path $external -ShowSecrets -AsObject -NoReport)
         Assert-True (@($specialFindings | Where-Object Value -eq 'synthetic-at-name').Count -eq 1) 'Literal archive name with @ and spaces not handled.'
         $embedded = Join-Path $external 'embedded.zip'
         [System.IO.File]::WriteAllBytes($embedded, (New-ZipBytes @{
             'inside.7z' = [System.IO.File]::ReadAllBytes((Join-Path $external 'container.7z'))
         }))
-        $nestedExternal = @(& $scanner -Path $external -ShowSecrets)
+        $nestedExternal = @(& $scanner -Path $external -ShowSecrets -AsObject -NoReport)
         Assert-True (@($nestedExternal | Where-Object { $_.Path -like '*embedded.zip!inside.7z!*' -and $_.Value -eq 'synthetic-external-archive' }).Count -eq 1) 'Nested external archive extraction failed.'
         $encrypted = Join-Path $external 'encrypted.7z'
         $null = & $sevenZip a '-t7z' '-pSynthetic-Test-Only' $encrypted $source '-bd' '-bb0'
         Assert-True ($LASTEXITCODE -eq 0) 'Could not create encrypted fixture.'
         $encryptedWarnings = @()
-        $null = & $scanner -Path $external -WarningVariable encryptedWarnings -WarningAction SilentlyContinue
+        $null = & $scanner -Path $external -AsObject -NoReport -WarningVariable encryptedWarnings -WarningAction SilentlyContinue
         Assert-True ($encryptedWarnings.Count -gt 0) 'Encrypted archive not reported.'
     }
     else { Write-Output 'External archive integration skipped: 7-Zip not installed.' }
@@ -397,7 +527,7 @@ password =
     [void][System.IO.Directory]::CreateDirectory($pdfRoot)
     [System.IO.File]::WriteAllBytes((Join-Path $pdfRoot 'sample.pdf'), (New-TestPdfBytes))
     $pdfWarnings = @()
-    $pdfFindings = @(& $scanner -Path $pdfRoot -ShowSecrets -WarningVariable pdfWarnings -WarningAction SilentlyContinue)
+    $pdfFindings = @(& $scanner -Path $pdfRoot -ShowSecrets -AsObject -NoReport -WarningVariable pdfWarnings -WarningAction SilentlyContinue)
     if ($null -ne (Get-Command pdftotext.exe -CommandType Application -ErrorAction SilentlyContinue)) {
         Assert-True (@($pdfFindings | Where-Object Value -eq 'synthetic-pdf').Count -eq 1) 'PDF text extraction failed.'
     }
@@ -406,10 +536,168 @@ password =
         Write-Output 'PDF extraction integration skipped: pdftotext not installed (missing-tool warning verified).'
     }
 
+    $reportInput = Join-Path $testRoot 'report-input'
+    $reportOutput = Join-Path $testRoot 'report-output'
+    [void][System.IO.Directory]::CreateDirectory($reportInput)
+    $reportScript = Join-Path $reportInput 'Script.mts'
+    [System.IO.File]::WriteAllText($reportScript, "comment`nPWD = `"synthetic-report-password`"; token = `"=1+1`"; other = `"synthetic-private-context`"")
+    [System.IO.File]::WriteAllText((Join-Path $reportInput 'empty.txt'), '')
+    [System.IO.File]::WriteAllBytes((Join-Path $reportInput 'binary.bin'), [byte[]]@(0, 1, 2))
+    [System.IO.File]::WriteAllBytes((Join-Path $reportInput 'broken.zip'), [byte[]]@(0x50, 0x4B, 3, 4, 0, 0))
+    [System.IO.File]::WriteAllBytes((Join-Path $reportInput 'office.docx'), $docx)
+    [System.IO.File]::WriteAllBytes((Join-Path $reportInput 'bundle.zip'), (New-ZipBytes @{
+        'inner.ini' = 'pwd=synthetic-report-archive'
+        'binary.bin' = [byte[]]@(0, 1, 2)
+    }))
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $reportInput '.git'))
+    $display = @(& $scanner -Path $reportInput -ReportDirectory $reportOutput -ErrorAction SilentlyContinue 6>&1)
+    $console = ($display | ForEach-Object { $_.ToString() }) -join "`n"
+    Assert-True ($console.Contains('Fundstelle: ' + $reportScript) -and $console.Contains('Zeile:      2') -and
+        $console.Contains('Ausschnitt:') -and $console.Contains('Extraktionszeile:')) 'Readable console findings are incomplete.'
+    $runDirectory = @(Get-ChildItem -LiteralPath $reportOutput -Directory)
+    Assert-True ($runDirectory.Count -eq 1) 'Expected a separate directory for each report run.'
+    $textReport = [System.IO.File]::ReadAllText((Join-Path $runDirectory[0].FullName 'scan.txt'))
+    $csvReport = @(Import-Csv -LiteralPath (Join-Path $runDirectory[0].FullName 'findings.csv') -UseCulture)
+    foreach ($text in @($console, $textReport)) {
+        Assert-True (-not $text.Contains('synthetic-report-password') -and -not $text.Contains('synthetic-private-context') -and
+            -not $text.Contains('=1+1') -and -not $text.Contains('synthetic-report-archive')) 'Masked report exposes a value or unrelated line context.'
+        Assert-True ($text.Contains('Status:                     Mit Einschraenkungen beendet') -and
+            $text.Contains('Dateien ermittelt:          6') -and
+            $text.Contains('Dateien ausgewertet:        3') -and
+            $text.Contains('Teilweise ausgewertet:      1') -and
+            $text.Contains('Nicht ausgewertet:          1') -and
+            $text.Contains('Dateien mit Lesefehlern:    1') -and
+            $text.Contains('Ausgeschlossene Ordner:     1') -and
+            $text.Contains('Dateien mit Fundstellen:    3') -and
+            $text.Contains('Verdaechtige Fundstellen:   5')) 'Report summary counts are inconsistent.'
+        Assert-True ($text.Contains('binary.bin') -and $text.Contains('broken.zip') -and
+            $text.Contains('Grund:')) 'Skipped and failed inputs are missing from the report.'
+    }
+    Assert-True ($csvReport.Count -eq 5 -and @($csvReport | Where-Object Value -ne '[MASKIERT]').Count -eq 0 -and
+        @($csvReport | Where-Object { $_.Context.Contains('synthetic-') -or $_.Context.Contains('=1+1') }).Count -eq 0) 'CSV findings or masking do not match the console.'
+    Assert-True (@($csvReport | Where-Object LineKind -eq 'Extracted').Count -eq 2) 'Extracted document line locations are not distinguished.'
+    $acl = Get-Acl -LiteralPath $runDirectory[0].FullName
+    Assert-True $acl.AreAccessRulesProtected 'Reports inherit potentially broad directory access.'
+
+    $clearReportOutput = Join-Path $testRoot 'clear-report-output'
+    $clearReportFindings = @(& $scanner -Path $reportInput -AsObject -ShowSecrets -ReportDirectory $clearReportOutput -ErrorAction SilentlyContinue)
+    Assert-True (@($clearReportFindings | Where-Object Value -eq '=1+1').Count -eq 1) 'Object mode changed the actual credential value.'
+    $clearDirectory = Get-ChildItem -LiteralPath $clearReportOutput -Directory | Select-Object -First 1
+    $clearCsv = @(Import-Csv -LiteralPath (Join-Path $clearDirectory.FullName 'findings.csv') -UseCulture)
+    Assert-True (@($clearCsv | Where-Object Value -eq "'=1+1").Count -eq 1) 'CSV formula-like values are not neutralized.'
+    $clearText = [System.IO.File]::ReadAllText((Join-Path $clearDirectory.FullName 'scan.txt'))
+    Assert-True ($clearText.Contains('synthetic-report-password') -and $clearText.Contains('synthetic-private-context')) 'Explicit plaintext mode does not include the requested context.'
+
+    $unsafeReportRejected = $false
+    try { $null = & $scanner -Path $reportInput -ReportDirectory (Join-Path $reportInput 'reports') -AsObject }
+    catch [System.Management.Automation.RuntimeException] { $unsafeReportRejected = $true }
+    Assert-True ($unsafeReportRejected -and -not (Test-Path -LiteralPath (Join-Path $reportInput 'reports'))) 'Report output inside the input tree was not rejected before creation.'
+
+    $emptyReportInput = Join-Path $testRoot 'empty-report-input'
+    $emptyReportOutput = Join-Path $testRoot 'empty-report-output'
+    [void][System.IO.Directory]::CreateDirectory($emptyReportInput)
+    $null = & $scanner -Path $emptyReportInput -ReportDirectory $emptyReportOutput -AsObject
+    $emptyDirectory = Get-ChildItem -LiteralPath $emptyReportOutput -Directory | Select-Object -First 1
+    $emptyCsvPath = Join-Path $emptyDirectory.FullName 'findings.csv'
+    Assert-True (([System.IO.File]::ReadAllLines($emptyCsvPath)).Count -eq 1 -and
+        @(Import-Csv -LiteralPath $emptyCsvPath -UseCulture).Count -eq 0) 'Empty scans must still write CSV column headers.'
+    Assert-True (([System.IO.File]::ReadAllText((Join-Path $emptyDirectory.FullName 'scan.txt'))).Contains('Keine Fundstellen erkannt.')) 'An empty scan lacks an explicit no-findings result.'
+
+    $abortedReportOutput = Join-Path $testRoot 'aborted-report-output'
+    $oneFinding = @(& $scanner -Path $readableRoot -AsObject -ReportDirectory $abortedReportOutput | Select-Object -First 1)
+    $abortedDirectory = Get-ChildItem -LiteralPath $abortedReportOutput -Directory | Select-Object -First 1
+    $abortedText = [System.IO.File]::ReadAllText((Join-Path $abortedDirectory.FullName 'scan.txt'))
+    Assert-True ($oneFinding.Count -eq 1 -and $abortedText.Contains('ABGEBROCHEN / UNVOLLSTAENDIG') -and
+        @(Import-Csv -LiteralPath (Join-Path $abortedDirectory.FullName 'findings.csv') -UseCulture).Count -eq 1) 'Interrupted scans must preserve partial findings without reporting success.'
+
+    $streamInput = Join-Path $testRoot 'stream-input'
+    $streamOutput = Join-Path $testRoot 'stream-reports'
+    [void][System.IO.Directory]::CreateDirectory($streamInput)
+    $streamValue = 'synthetic "quoted",; value'
+    [System.IO.File]::WriteAllText((Join-Path $streamInput 'many.cfg'), ("password='$streamValue'`n" * 270))
+    & {
+        $seen = 0
+        & $scanner -Path $streamInput -AsObject -ShowSecrets -ReportDirectory $streamOutput | ForEach-Object {
+            $seen++
+            if ($seen -eq 128 -or $seen -eq 256) {
+                $run = Get-ChildItem -LiteralPath $streamOutput -Directory | Select-Object -First 1
+                $liveCsv = @(Import-Csv -LiteralPath (Join-Path $run.FullName 'findings.csv') -UseCulture)
+                $liveText = Get-Content -LiteralPath (Join-Path $run.FullName 'scan.txt') -Raw -Encoding UTF8
+                Assert-True ($liveCsv.Count -eq $seen -and
+                    @($liveCsv | Where-Object Value -ne $streamValue).Count -eq 0) 'CSV batches are not readable during the scan or corrupt quoting.'
+                Assert-True ($liveText.Contains('LAEUFT / UNVOLLSTAENDIG') -and
+                    $liveText.Contains("[Fund $seen]") -and -not $liveText.Contains('SCAN-ZUSAMMENFASSUNG')) 'Incremental TXT findings or the unfinished-run marker are missing.'
+            }
+        }
+        Assert-True ($seen -eq 270) 'Incremental reports changed the object pipeline.'
+    }
+    $streamRun = Get-ChildItem -LiteralPath $streamOutput -Directory | Select-Object -First 1
+    $streamCsv = @(Import-Csv -LiteralPath (Join-Path $streamRun.FullName 'findings.csv') -UseCulture)
+    $streamText = [System.IO.File]::ReadAllText((Join-Path $streamRun.FullName 'scan.txt'))
+    Assert-True ($streamCsv.Count -eq 270 -and $streamCsv[-1].Line -eq 270 -and
+        $streamText.Contains('Verdaechtige Fundstellen:   270') -and
+        $streamText.IndexOf('SCAN-ZUSAMMENFASSUNG') -gt $streamText.IndexOf('[Fund 270]')) 'Final partial CSV batch or appended summary is incomplete.'
+
+    $contextInput = Join-Path $testRoot 'long-context'
+    [void][System.IO.Directory]::CreateDirectory($contextInput)
+    [System.IO.File]::WriteAllText((Join-Path $contextInput 'long.mts'),
+        (('x' * 1000) + ' PWD = "synthetic-context-value" ' + ('y' * 1000)))
+    $bounded = @(& $scanner -Path $contextInput -AsObject -NoReport -ShowSecrets)
+    Assert-True ($bounded.Count -eq 1 -and $bounded[0].Context.Length -le 212 -and
+        $bounded[0].Context.Contains('PWD = "synthetic-context-value"')) 'Long context must remain bounded around the actual finding.'
+
+    foreach ($failurePoint in @('DuringScan', 'AtCompletion', 'CsvDuringScan')) {
+        & {
+            $failedReportOutput = Join-Path $testRoot "failed-report-$failurePoint"
+            $failure = @{ Injected = $false }
+            function Write-Progress {
+                param(
+                    [int]$Id, [string]$Activity, [string]$Status,
+                    [string]$CurrentOperation, [int]$PercentComplete = -1, [switch]$Completed
+                )
+                if (-not $failure.Injected -and
+                    (($Completed -and $failurePoint -eq 'AtCompletion') -or
+                    (-not $Completed -and $PercentComplete -eq 0 -and $failurePoint -in @('DuringScan', 'CsvDuringScan')))) {
+                    $failure.Injected = $true
+                    $kind = 'Text'
+                    if ($failurePoint -eq 'CsvDuringScan') { $kind = 'Csv' }
+                    $reportWriters[$kind].Dispose()
+                    $reportWriters[$kind] = [System.IO.StreamWriter]::new(
+                        [ScannerFailingReportStream]::new(), [System.Text.UTF8Encoding]::new($false), 128
+                    )
+                }
+            }
+            $ProgressPreference = 'Continue'
+            $information = @()
+            $writeFailed = $false
+            $failureInput = $readableRoot
+            if ($failurePoint -eq 'CsvDuringScan') { $failureInput = $streamInput }
+            try {
+                $null = & $scanner -Path $failureInput -ReportDirectory $failedReportOutput `
+                    -InformationVariable information -ErrorAction Stop 6>&1
+            }
+            catch [System.Management.Automation.RuntimeException] { $writeFailed = $true }
+            $failureDisplay = ($information | ForEach-Object { $_.ToString() }) -join "`n"
+            Assert-True ($failure.Injected -and $writeFailed -and
+                $failureDisplay.Contains('BERICHTSSPEICHERUNG FEHLGESCHLAGEN') -and
+                -not $failureDisplay.Contains('TXT-Bericht:')) "A report write failure must be explicit, not look like a saved report ($failurePoint)."
+        }
+    }
+
     $empty = Join-Path $testRoot 'empty'
     [void][System.IO.Directory]::CreateDirectory($empty)
     & {
-        . $scanner -Path $empty
+        . $scanner -Path $empty -AsObject -NoReport
+        $probeStream = [ScannerCountingStream]::new([byte[]]::new(8MB))
+        try {
+            $null = Invoke-ScanContent -Stream $probeStream -Name 'binary.bin' -Source 'synthetic.bin' `
+                -Depth 0 -Budget @{ Remaining = 100MB; Entries = 0 }
+            Assert-True ($probeStream.BytesRead -le 4096) 'Binary rejection still reads the complete file.'
+        }
+        finally { $probeStream.Dispose() }
+        $null = Find-InText -Text ("password=synthetic-counter-only`n" * 2000) -Source 'synthetic.cfg'
+        Assert-True ($stats.Findings -eq 2000 -and $findingCounts['Credential-Zuweisung'] -eq 2000 -and
+            $reportBuffer.Count -eq 0) 'NoReport retains findings or loses aggregate counts.'
         $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $output = Invoke-LocalProgram $shell @('-NoProfile', '-NonInteractive', '-Command', '[Console]::Write("synthetic argument")')
         Assert-True ([System.Text.Encoding]::UTF8.GetString($output) -eq 'synthetic argument') 'External process quoting failed.'
