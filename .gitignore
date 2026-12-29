@@ -1,0 +1,8 @@
+# Local scan reports may contain credentials or personal data.
+/reports/
+/scan-results/
+*.csv
+*.log
+
+# Temporary files
+*.tmp
