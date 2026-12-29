@@ -145,8 +145,42 @@ function Test-LegacyOffice {
             [DateTime]::UtcNow -lt $deadline) {
             Start-Sleep -Milliseconds 200
         }
-        $found = @(& $scanner -Path $Directory -ShowSecrets -AsObject -NoReport)
+        $scanOptions = @{ Path = $Directory; ShowSecrets = $true; AsObject = $true; NoReport = $true }
+        if ($Kind -eq 'Excel') { $scanOptions.ExcludeDirectory = @('empty-workbook') }
+        $officeWarnings = @()
+        $found = @(& $scanner @scanOptions -WarningVariable officeWarnings -WarningAction SilentlyContinue)
         Assert-True (@($found | Where-Object Value -eq "synthetic-legacy-$Kind").Count -eq 1) "Legacy Office extraction failed: $Kind"
+        if ($Kind -eq 'Excel') {
+            Assert-True ($found.Count -eq 3 -and
+                @($found | Where-Object { $_.Sheet -eq 'Credentials' -and $_.Cell -eq 'A1:B1' }).Count -eq 1 -and
+                @($found | Where-Object { $_.Sheet -eq 'Offset' -and $_.Cell -eq 'AA7:AB7' -and
+                    $_.Value -eq 'synthetic-excel-"quoted" value' }).Count -eq 1 -and
+                @($found | Where-Object { $_.Sheet -eq 'Single' -and $_.Cell -eq 'D20' -and
+                    $_.Value -eq 'synthetic-excel-single' }).Count -eq 1) 'Excel cell locations, complete pair values or empty-column handling failed.'
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            while (@(Get-Process -Name $program -ErrorAction SilentlyContinue).Count -gt 0 -and
+                [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 200
+            }
+            $emptyDirectory = Join-Path $Directory 'empty-workbook'
+            $reportDirectory = Join-Path $Directory 'empty-reports'
+            $officeWarnings = @()
+            $emptyFindings = @(& $scanner -Path $emptyDirectory -AsObject -ReportDirectory $reportDirectory `
+                -WarningVariable officeWarnings -WarningAction SilentlyContinue)
+            $run = Get-ChildItem -LiteralPath $reportDirectory -Directory | Select-Object -First 1
+            $report = [System.IO.File]::ReadAllText((Join-Path $run.FullName 'scan.txt'))
+            Assert-True ($officeWarnings.Count -eq 0 -and $emptyFindings.Count -eq 0 -and
+                $report.Contains('Status:                     Abgeschlossen') -and
+                $report.Contains('Dateien ausgewertet:        1') -and
+                $report.Contains('Leere Excel-Arbeitsmappen:   1') -and
+                -not $report.Contains((Join-Path $emptyDirectory 'empty.xls'))) 'An empty workbook is still listed as a problem or changes the findings.'
+            [System.IO.File]::Delete((Join-Path $emptyDirectory 'empty.xls'))
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            while (@(Get-Process -Name $program -ErrorAction SilentlyContinue).Count -gt 0 -and
+                [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 200
+            }
+        }
         [System.IO.File]::Delete($file)
         Write-Output "Office integration passed: $Kind"
         return
@@ -168,9 +202,28 @@ function Test-LegacyOffice {
                 $application.EnableEvents = $false
                 $document = $application.Workbooks.Add()
                 $sheet = $document.Worksheets.Item(1)
+                $sheet.Name = 'Credentials'
                 $sheet.Cells.Item(1, 1) = 'password'
                 $sheet.Cells.Item(1, 2) = 'synthetic-legacy-Excel'
+                $sheet.Cells.Item(2, 1) = 'Password'
+                $sheet.Cells.Item(2, 3) = 'synthetic-disconnected-value'
+                $sheet.Cells.Item(3, 1) = 'Password'
+                $offsetSheet = $document.Worksheets.Add()
+                $offsetSheet.Name = 'Offset'
+                $offsetSheet.Cells.Item(7, 27) = 'api_key'
+                $offsetSheet.Cells.Item(7, 28) = 'synthetic-excel-"quoted" value'
+                $singleSheet = $document.Worksheets.Add()
+                $singleSheet.Name = 'Single'
+                $singleSheet.Cells.Item(20, 4) = 'pwd=synthetic-excel-single'
                 $document.SaveAs($file, 56)
+                $emptyDocument = $application.Workbooks.Add()
+                $emptyDirectory = Join-Path $Directory 'empty-workbook'
+                [void][System.IO.Directory]::CreateDirectory($emptyDirectory)
+                try { $emptyDocument.SaveAs((Join-Path $emptyDirectory 'empty.xls'), 56) }
+                finally {
+                    $emptyDocument.Close(0)
+                    [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($emptyDocument)
+                }
             }
             'PowerPoint' {
                 $document = $application.Presentations.Add(0)
@@ -315,6 +368,119 @@ password =
     $readableMasked = @(& $scanner -Path $readableRoot -AsObject -NoReport)
     Assert-True ($readableMasked.Count -eq $readableFiles.Count -and
         @($readableMasked | Where-Object Value -ne '[MASKIERT]').Count -eq 0) 'Extension-independent text scan did not preserve masking.'
+
+    $ignoreInput = Join-Path $testRoot 'ignore-input'
+    $ignoreOutput = Join-Path $testRoot 'ignore-output'
+    [void][System.IO.Directory]::CreateDirectory($ignoreInput)
+    [System.IO.File]::WriteAllText((Join-Path $ignoreInput 'default.cfg'), @'
+Password="synthetic-outside-section"
+[RtsUserInfo]
+Password="synthetic-reviewed-uft"; pwd="synthetic-neighbor"
+"Password": "synthetic-json-property"
+Passwd="synthetic-passwd"
+[Other]
+Password="synthetic-other-section"
+[RtsUserInformation]
+Password="synthetic-similar-section"
+[rTsUsErInFo]
+pAsSwOrD="synthetic-reviewed-case"
+[RtsUserInfo] trailing-junk
+Password="synthetic-malformed-section"
+'@)
+    [System.IO.File]::WriteAllText((Join-Path $ignoreInput 'default.cfg.bak'), "[RtsUserInfo]`nPassword=synthetic-backup")
+    [System.IO.File]::WriteAllText((Join-Path $ignoreInput 'other.cfg'), "[RtsUserInfo]`nPassword=synthetic-other-file")
+    [System.IO.File]::WriteAllBytes((Join-Path $ignoreInput 'uft.zip'), (New-ZipBytes @{
+        'nested/default.cfg' = "[RtsUserInfo]`nPassword=synthetic-reviewed-archive"
+        'nested/other.cfg' = "[RtsUserInfo]`nPassword=synthetic-archive-other"
+    }))
+    $ignoreFindings = @(& $scanner -Path $ignoreInput -AsObject -ShowSecrets -ReportDirectory $ignoreOutput)
+    Assert-True ($ignoreFindings.Count -eq 10 -and
+        @($ignoreFindings | Where-Object Value -like 'synthetic-reviewed-*').Count -eq 0) 'The UFT exception is missing or ignores other password fields.'
+    foreach ($expected in @('synthetic-outside-section', 'synthetic-neighbor', 'synthetic-passwd',
+        'synthetic-other-section', 'synthetic-similar-section', 'synthetic-backup', 'synthetic-other-file',
+        'synthetic-archive-other', 'synthetic-malformed-section', 'synthetic-json-property')) {
+        Assert-True (@($ignoreFindings | Where-Object Value -eq $expected).Count -eq 1) "A genuine finding was lost to the ignore rule: $expected"
+    }
+    $ignoreRun = Get-ChildItem -LiteralPath $ignoreOutput -Directory | Select-Object -First 1
+    $ignoreText = [System.IO.File]::ReadAllText((Join-Path $ignoreRun.FullName 'scan.txt'))
+    $ignoreCsvText = [System.IO.File]::ReadAllText((Join-Path $ignoreRun.FullName 'findings.csv'))
+    Assert-True ($ignoreText.Contains('[Ignoriert 1]') -and $ignoreText.Contains('uft-rts-userinfo-password') -and
+        $ignoreText.Contains('Ignorierte Fundstellen:     3') -and $ignoreText.Contains('Zeile:      3')) 'Ignored findings are not auditable with location and rule.'
+    Assert-True (-not $ignoreText.Contains('synthetic-reviewed-') -and
+        -not $ignoreCsvText.Contains('synthetic-reviewed-') -and
+        @($ignoreFindings | Where-Object { $_.Context.Contains('synthetic-reviewed-') }).Count -eq 0) 'ShowSecrets leaked an ignored value through a report or neighboring finding context.'
+    $withoutIgnores = @(& $scanner -Path $ignoreInput -AsObject -NoReport -ShowSecrets -IgnoreRules @())
+    Assert-True ($withoutIgnores.Count -eq 13) 'Ignore rules cannot be disabled.'
+    $customRules = @(@{
+        Id = 'reviewed-specific-line'; FileName = 'other.cfg'; Type = 'Credential-Zuweisung'
+        Path = Join-Path $ignoreInput 'other.cfg'; Line = 2; Key = 'Password'; Reason = 'Reviewed test case'
+    })
+    $customFindings = @(& $scanner -Path $ignoreInput -AsObject -NoReport -ShowSecrets -IgnoreRules $customRules)
+    Assert-True ($customFindings.Count -eq 12 -and
+        @($customFindings | Where-Object Value -eq 'synthetic-other-file').Count -eq 0 -and
+        @($customFindings | Where-Object Value -eq 'synthetic-archive-other').Count -eq 1 -and
+        @($customFindings | Where-Object Value -eq 'synthetic-reviewed-uft').Count -eq 1) 'Custom ignore rules do not replace defaults or respect path and line scope.'
+    foreach ($invalidRule in @(
+        @{ Id = 'too-broad'; FileName = 'default.cfg'; Type = 'Credential-Zuweisung'; Reason = 'Test' },
+        @{ Id = 'bad-line'; FileName = 'default.cfg'; Type = 'Credential-Zuweisung'; Reason = 'Test'; Line = 0 },
+        @{ Id = 'bad-field'; FileName = 'default.cfg'; Type = 'Credential-Zuweisung'; Reason = 'Test'; Key = 'Password'; Seciton = 'RtsUserInfo' }
+    )) {
+        $rejected = $false
+        try { $null = & $scanner -Path $ignoreInput -AsObject -NoReport -IgnoreRules @($invalidRule) }
+        catch [System.Management.Automation.RuntimeException] { $rejected = $true }
+        Assert-True $rejected 'An invalid or overly broad ignore rule was silently accepted.'
+    }
+
+    $overlapInput = Join-Path $testRoot 'ignore-overlap'
+    [void][System.IO.Directory]::CreateDirectory($overlapInput)
+    $ignoredJwt = 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.c3ludGhldGlj'
+    [System.IO.File]::WriteAllText((Join-Path $overlapInput 'DeFaUlT.CfG'), "[RtsUserInfo]`nPassword=`"$ignoredJwt`"; pwd=synthetic-neighbor-token")
+    $overlapOutput = Join-Path $testRoot 'overlap-output'
+    $overlapFindings = @(& $scanner -Path $overlapInput -AsObject -ShowSecrets -ReportDirectory $overlapOutput)
+    $overlapRun = Get-ChildItem -LiteralPath $overlapOutput -Directory | Select-Object -First 1
+    $overlapReport = [System.IO.File]::ReadAllText((Join-Path $overlapRun.FullName 'scan.txt'))
+    Assert-True ($overlapFindings.Count -eq 1 -and $overlapFindings[0].Value -eq 'synthetic-neighbor-token' -and
+        -not $overlapReport.Contains($ignoredJwt) -and $overlapReport.Contains('Ignorierte Fundstellen:     2')) 'Overlapping token recognition exposed a reviewed ignored value.'
+
+    $authInput = Join-Path $testRoot 'authorization'
+    [void][System.IO.Directory]::CreateDirectory($authInput)
+    [System.IO.File]::WriteAllText((Join-Path $authInput 'headers.txt'), @'
+Visual Basic
+language = "Visual Basic .NET"
+Basic synthetic-without-header
+Bearer synthetic-without-header
+Authorization: Visual Basic
+X-Authorization: Basic synthetic-not-authorization
+Authorization: Basic dXNlcjpwYXNz
+authorization = "Bearer synthetic-auth-token"
+{"Authorization": "Bearer synthetic-json-token"}
+Proxy-Authorization: Basic cHJveHk6cGFzcw==
+'@)
+    $authFindings = @(& $scanner -Path $authInput -AsObject -NoReport -ShowSecrets)
+    Assert-True ($authFindings.Count -eq 4 -and
+        @($authFindings | Where-Object { $_.Type -ne 'Authorization-Header' -or $_.Line -lt 7 }).Count -eq 0) 'Authorization recognition lost real headers or matches Visual Basic and unrelated values.'
+
+    $sheetInput = Join-Path $testRoot 'spreadsheet-input'
+    $sheetOutput = Join-Path $testRoot 'spreadsheet-output'
+    [void][System.IO.Directory]::CreateDirectory($sheetInput)
+    [System.IO.File]::WriteAllBytes((Join-Path $sheetInput 'cells.xlsx'), (New-ZipBytes @{
+        'xl/worksheets/sheet1.xml' = @'
+<worksheet><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>Password</t></is></c><c r="B1"/><c r="C1"/></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>Password</t></is></c><c r="C2" t="inlineStr"><is><t>synthetic-gap-value</t></is></c></row>
+<row><c r="AA7" t="inlineStr"><is><t>password</t></is></c><c r="AB7" t="inlineStr"><is><t>synthetic adjacent "quoted" value</t></is></c></row>
+</sheetData></worksheet>
+'@
+    }))
+    $sheetFindings = @(& $scanner -Path $sheetInput -AsObject -ReportDirectory $sheetOutput -ShowSecrets)
+    Assert-True ($sheetFindings.Count -eq 1 -and $sheetFindings[0].LineKind -eq 'Cell' -and
+        $sheetFindings[0].Cell -eq 'AA7:AB7' -and
+        $sheetFindings[0].Value -eq 'synthetic adjacent "quoted" value') 'Spreadsheet cells are joined across blanks or their locations and complete values are lost.'
+    $sheetRun = Get-ChildItem -LiteralPath $sheetOutput -Directory | Select-Object -First 1
+    $sheetText = [System.IO.File]::ReadAllText((Join-Path $sheetRun.FullName 'scan.txt'))
+    $sheetCsv = @(Import-Csv -LiteralPath (Join-Path $sheetRun.FullName 'findings.csv') -UseCulture)
+    Assert-True ($sheetText.Contains('Zelle(n):   AA7:AB7') -and
+        $sheetCsv.Count -eq 1 -and $sheetCsv[0].Cell -eq 'AA7:AB7') 'Cell locations are missing from TXT or CSV reports.'
 
     $encodingRoot = Join-Path $testRoot 'encodings'
     [void][System.IO.Directory]::CreateDirectory($encodingRoot)
@@ -715,6 +881,88 @@ password =
         try { $null = Invoke-LocalProgram (Join-Path $empty 'missing-tool.exe') @() }
         catch [System.ComponentModel.Win32Exception] { $missingRejected = $true }
         Assert-True $missingRejected 'Missing executable error was hidden by process cleanup.'
+        $emptyExitCode = 0
+        $emptyOutput = Invoke-LocalProgram $shell @('-NoProfile', '-NonInteractive', '-Command', 'exit 3') `
+            -SuccessExitCodes @(0, 3) -ExitCode ([ref]$emptyExitCode)
+        Assert-True ($emptyExitCode -eq 3 -and $emptyOutput.Length -eq 0) 'Explicit successful worker status was not returned.'
+        $nonzeroRejected = $false
+        try { $null = Invoke-LocalProgram $shell @('-NoProfile', '-NonInteractive', '-Command', 'exit 3') }
+        catch [System.IO.InvalidDataException] { $nonzeroRejected = $true }
+        Assert-True $nonzeroRejected 'Nonzero converter exit codes are accepted without explicit approval.'
+    }
+    & {
+        . $scanner -Path $empty -AsObject -NoReport
+        $officeAvailable.Excel = $true
+        $workerResult = @{ ExitCode = 3; Text = "`r`n" }
+        function Get-Process {
+            param([string]$Name)
+            Assert-True ($Name -eq 'EXCEL') 'Unexpected process lookup in empty-workbook test.'
+        }
+        function Invoke-LocalProgram {
+            param([string]$Program, [string[]]$ArgumentList, [int[]]$SuccessExitCodes, [ref]$ExitCode)
+            Assert-True (3 -in $SuccessExitCodes) 'Excel empty-workbook status was not allowed.'
+            $ExitCode.Value = $workerResult.ExitCode
+            return ,([System.Text.Encoding]::UTF8.GetBytes($workerResult.Text))
+        }
+        $content = [byte[]]@(0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1)
+        $currentFile = @{ Path = 'empty.xls'; HadText = $false; Incomplete = $false; Failed = $false }
+        $emptyWarnings = @(Invoke-ScanContent -Bytes $content -Name 'empty.xls' -Source 'empty.xls' `
+            -Depth 0 -Budget @{ Remaining = 100MB; Entries = 0 } -LocalFile 'empty.xls' 3>&1)
+        Assert-True ($emptyWarnings.Count -eq 0 -and $issues.Count -eq 0 -and
+            $currentFile.HadText -and -not $currentFile.Incomplete -and
+            $stats.EmptyWorkbooks -eq 1 -and $stats.Scanned -eq 1 -and $stats.Findings -eq 0) 'An explicitly empty workbook is not counted as successfully read.'
+        $workerResult.ExitCode = 0
+        $currentFile = @{ Path = 'unreadable.xls'; HadText = $false; Incomplete = $false; Failed = $false }
+        $unreadableWarnings = @(Invoke-ScanContent -Bytes $content -Name 'unreadable.xls' -Source 'unreadable.xls' `
+            -Depth 0 -Budget @{ Remaining = 100MB; Entries = 0 } -LocalFile 'unreadable.xls' 3>&1)
+        Assert-True ($unreadableWarnings.Count -eq 1 -and $issues.Count -eq 1 -and
+            $currentFile.Incomplete -and -not $currentFile.HadText -and
+            $stats.EmptyWorkbooks -eq 1) 'Missing extracted text without an empty-workbook confirmation is silently accepted.'
+        $workerResult.Text = @'
+{"Kind":"Row","Sheet":"Credentials","Row":12,"Cells":[{"Column":27,"Text":"password"},{"Column":28,"Text":"synthetic complete cell value"}]}
+{"Kind":"Row","Sheet":"Credentials","Row":13,"Cells":[{"Column":1,"Text":"Password"}]}
+{"Kind":"Row","Sheet":"Credentials","Row":14,"Cells":[{"Column":1,"Text":"Password"},{"Column":3,"Text":"synthetic-disconnected"}]}
+{"Kind":"Row","Sheet":"Credentials","Row":15,"Cells":[{"Column":2,"Text":"pwd=synthetic-inline-cell"}]}
+{"Kind":"Unscanned"}
+'@
+        $currentFile = @{ Path = 'cells.xls'; HadText = $false; Incomplete = $false; Failed = $false }
+        $excelResults = @(Invoke-ScanContent -Bytes $content -Name 'cells.xls' -Source 'cells.xls' `
+            -Depth 0 -Budget @{ Remaining = 100MB; Entries = 0 } -LocalFile 'cells.xls' 3>&1)
+        $excelWarnings = @($excelResults | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+        $excelFindings = @($excelResults | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })
+        Assert-True ($excelFindings.Count -eq 2 -and $excelWarnings.Count -eq 1 -and
+            $currentFile.HadText -and $currentFile.Incomplete -and
+            @($excelFindings | Where-Object { $_.Sheet -eq 'Credentials' -and $_.Cell -eq 'AA12:AB12' -and $_.Line -eq 12 }).Count -eq 1 -and
+            @($excelFindings | Where-Object { $_.Sheet -eq 'Credentials' -and $_.Cell -eq 'B15' -and $_.LineKind -eq 'Cell' }).Count -eq 1) 'Excel metadata, gaps or explicitly unscanned workbook content are handled incorrectly.'
+        foreach ($invalidMetadata in @('not-json', '{"Kind":"Row","Sheet":"Test","Row":1,"Cells":[{"Column":1}]}',
+            '{"Kind":"Row","Sheet":"Test","Row":0,"Cells":[{"Column":1,"Text":"password=synthetic"}]}')) {
+            $workerResult.Text = $invalidMetadata
+            $rejectedMetadata = $false
+            try {
+                $null = Invoke-ScanContent -Bytes $content -Name 'invalid.xls' -Source 'invalid.xls' `
+                    -Depth 0 -Budget @{ Remaining = 100MB; Entries = 0 } -LocalFile 'invalid.xls'
+            }
+            catch [System.IO.InvalidDataException] { $rejectedMetadata = $true }
+            Assert-True $rejectedMetadata 'Invalid Excel metadata was silently accepted as a completed scan.'
+        }
+    }
+    & {
+        $excelIgnore = @(@{
+            Id = 'reviewed-cell'; FileName = 'reviewed.xls'; Type = 'Credential-Zuweisung'
+            Key = 'Password'; Reason = 'Reviewed synthetic cell'
+        })
+        . $scanner -Path $empty -AsObject -NoReport -ShowSecrets -IgnoreRules $excelIgnore
+        $cellFindings = @(Find-InExcelText -Source 'reviewed.xls' -Text (
+            '{"Kind":"Row","Sheet":"Review","Row":1,"Cells":[{"Column":1,"Text":"Password"},{"Column":2,"Text":"' +
+            $ignoredJwt + '"},{"Column":4,"Text":"api_key"},{"Column":5,"Text":"synthetic-real-cell"}]}'
+        ))
+        Assert-True ($cellFindings.Count -eq 1 -and $cellFindings[0].Value -eq 'synthetic-real-cell' -and
+            $stats.Ignored -eq 1) 'A token detector bypassed an ignored spreadsheet pair.'
+        $neighborCells = @(Find-InExcelText -Source 'reviewed.xls' -Text @'
+{"Kind":"Row","Sheet":"Review","Row":2,"Cells":[{"Column":1,"Text":"client_secret"},{"Column":2,"Text":"Password=\"synthetic-reviewed-cell\"; pwd=synthetic-cell-neighbor"}]}
+'@)
+        Assert-True ($neighborCells.Count -eq 1 -and $neighborCells[0].Value -eq 'synthetic-cell-neighbor' -and
+            -not $neighborCells[0].Context.Contains('synthetic-reviewed-cell')) 'A spreadsheet pair or neighboring finding exposed an ignored direct cell value.'
     }
     if ($IncludeOfficeIntegration) {
         $legacy = Join-Path $testRoot 'legacy'

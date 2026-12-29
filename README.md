@@ -41,7 +41,9 @@ Die Abschlussübersicht enthält:
   werden noch nicht bearbeitete Dateien separat gezählt.
 - Dateien mit Fundstellen, Gesamtzahl der Verdachtsstellen und Aufteilung
   nach Fundtyp.
+- Ignorierte Fundstellen und Anzahl konfigurierter Ignore-Regeln.
 - Ausgewertete Texteinheiten einschließlich Dokument-/Archivteilen.
+- Erfolgreich gelesene, leere Excel-Arbeitsmappen, auch innerhalb von Archiven.
 - Ausgeschlossene Verzeichnisse und eine Liste nicht geprüfter bzw.
   ausgeschlossener Inhalte mit vollständigem Pfad und Grund.
 
@@ -53,11 +55,19 @@ in Office-Dateien, werden dabei ausdrücklich als nicht geprüft erfasst.
 konfigurierten Mustern geprüft wurden, nicht dass die Datei garantiert
 keine Geheimnisse enthält.
 
+Erfolgreich über Excel gelesene Arbeitsmappen ohne Zellwerte oder Formeln
+erscheinen nicht einzeln als Prüfproblem, sondern zählen als ausgewertet und
+zusätzlich unter „Leere Excel-Arbeitsmappen“. Kommentare, Zeichnungsobjekte
+oder andere Blatttypen verhindern diese Einstufung. Fehlgeschlagene oder
+nicht mögliche Prüfungen bleiben mit Pfad und Grund sichtbar; dasselbe gilt
+für PDFs ohne extrahierbare Textebene. Bestehende Berichte werden nicht
+nachträglich verändert.
+
 Pro Lauf entstehen automatisch zwei Dateien in einem eigenen, mit Zeitstempel
 und zufälliger Kennung benannten Unterverzeichnis:
 
-- `scan.txt`: Alle konkreten Fundstellen; Zusammenfassung und Prüfprobleme
-  stehen am Ende.
+- `scan.txt`: Alle konkreten Fundstellen und geheimnisfreie Nachweise
+  ignorierter Treffer; Zusammenfassung und Prüfprobleme stehen am Ende.
 - `findings.csv`: Fundstellen für Excel und Weiterverarbeitung; mit
   Spaltenüberschriften auch bei null Treffern.
 
@@ -120,11 +130,12 @@ Verfügung, ohne die lesbaren Konsolenblöcke und die Konsolenzusammenfassung:
 
 ```powershell
 .\Find-SensitiveData.ps1 -Path 'C:\Daten' -AsObject -NoReport |
-    Select-Object Path, Line, Type, Value, Context, LineKind
+    Select-Object Path, Line, Type, Value, Context, LineKind, Sheet, Cell
 ```
 
 Objekte und automatische CSV-Berichte enthalten `Path`, `Line`, `Type`,
-`Value`, `Context` und `LineKind` (`Text` oder `Extracted`).
+`Value`, `Context`, `LineKind` (`Text`, `Extracted` oder `Cell`) sowie
+`Sheet` und `Cell`. Nicht verfügbare Blatt-/Zellangaben bleiben leer.
 Auch im Objektmodus werden Berichte gespeichert, sofern `-NoReport` fehlt;
 deren Pfade sind dann mit `-Verbose` sichtbar.
 Werte sind standardmäßig vollständig maskiert. Erkannt werden typische
@@ -132,6 +143,71 @@ Zuweisungen von Passwörtern, Benutzernamen, Secrets und API-Keys, einzeilige
 XML-Credentials, Basic-/Bearer-Header, private Schlüsselmarkierungen,
 ausgewählte AWS-/GitHub-/Slack-Tokenformate, JWTs und Zugangsdaten in URLs.
 Mit `-IncludeEmailAddresses` werden zusätzlich E-Mail-Adressen gemeldet.
+Basic/Bearer wird nur im Kontext von `Authorization:` bzw.
+`Proxy-Authorization:` erkannt, auch mit `=` oder als JSON-Feld.
+Bezeichnungen wie „Visual Basic“ und alleinstehendes `Basic`/`Bearer`
+erzeugen keinen Header-Treffer.
+
+## Überprüfte Fundstellen ignorieren
+
+Standardmäßig gilt ausschließlich diese UFT-Ausnahme: In einer Datei namens
+`default.cfg` wird der Schlüssel `Password` im INI-Abschnitt `[RtsUserInfo]`
+nicht als Verdachtsstelle ausgegeben. Dateiname, Abschnitt und Schlüssel
+werden ohne Beachtung der Groß-/Kleinschreibung verglichen. Die INI-Zuweisung
+mit `=` muss am Zeilenanfang stehen; Einrückung ist erlaubt. Andere Schlüssel,
+andere Abschnitte und andere Dateinamen bleiben prüfbar. Die Regel gilt
+auch für entsprechende Archivmitglieder. Sie ist eine bewusst konfigurierte
+Ausnahme, keine automatische Bewertung eines Werts als ungefährlich.
+
+Mit `-IgnoreRules` lässt sich die Liste ersetzen:
+
+```powershell
+$ignoreRules = @(
+    @{
+        Id = 'uft-rts-userinfo-password'
+        FileName = 'default.cfg'
+        Type = 'Credential-Zuweisung'
+        Section = 'RtsUserInfo'
+        Key = 'Password'
+        Reason = 'Geprueftes UFT-Laufzeitmetadatum'
+    }
+)
+.\Find-SensitiveData.ps1 -Path 'C:\Daten' -IgnoreRules $ignoreRules
+```
+
+Jede Regel benötigt `Id` (eindeutig), `FileName` (literaler Dateiname ohne
+Pfad oder Wildcards), `Type` (exakter aktivierter Fundtyp) und `Reason`.
+Zusätzlich ist mindestens eine Eingrenzung erforderlich:
+
+| Feld | Bedeutung |
+|---|---|
+| `Section` | Exakter INI-Abschnitt, nur bei Zuweisungen am Zeilenanfang in lesbarem Originaltext |
+| `Key` | Exakter Credential-Schlüssel, z. B. `Password`; keine Wildcards |
+| `Line` | Positive Originalzeile; bei `Extracted` Extraktionszeile, bei `Cell` Excel-Zeilennummer |
+| `Path` | PowerShell-Wildcard-Muster für den vollständigen Fundpfad, einschließlich `!`-Containerteilen |
+
+Alle angegebenen Bedingungen müssen zutreffen. Bei Containerteilen bezeichnet
+`FileName` deren letzten Namen, beispielsweise `default.cfg` oder
+`sheet1.xml`. `Key` gilt für Credential-Zuweisungen und Excel-Schlüssel-/Wertpaare.
+Ungültige Regeln brechen vor dem Scan mit einer ausdrücklichen Fehlermeldung ab.
+Eigene Listen ersetzen die Standardregel vollständig; bei Bedarf diese
+übernehmen und weitere Hashtables ergänzen. Alle Ausnahmen deaktivieren:
+
+```powershell
+.\Find-SensitiveData.ps1 -Path 'C:\Daten' -IgnoreRules @()
+```
+
+Ignorierte Fundstellen stehen in `scan.txt` mit Pfad, Zeile bzw. Zelladresse,
+Fundtyp, Regel-ID und Grund, **ohne Wert oder Ausschnitt, auch mit
+`-ShowSecrets`**. Sie zählen separat und erscheinen nicht in `findings.csv`
+oder der Objektpipeline. Überlappende Detektoren desselben ignorierten Werts
+werden ebenfalls unterdrückt; bei benachbarten echten Treffern wird der
+ignorierte Wert im Klartextkontext geschwärzt. Regel-IDs und Gründe dürfen
+selbst keine Geheimnisse enthalten. Die Konsole zeigt die Anzahl in der
+Zusammenfassung; `-Verbose` zusätzlich die betroffenen Pfade und Regel-IDs.
+Mit `-NoReport` entfällt der dauerhafte Nachweis.
+
+## Lesbare Inhalte und Kodierungen
 
 Alle Dateien werden zunächst unabhängig von ihrer Endung auf lesbaren
 Textinhalt geprüft. Das gilt beispielsweise für `.mts`, unbekannte Endungen
@@ -194,12 +270,25 @@ Sicheres Überschreiben gelöschter Daten wird nicht zugesichert.
 
 Die Fundstelle hat innerhalb eines Containers beispielsweise den Pfad
 `C:\Daten\backup.zip!bericht.docx!word/document.xml`.
-`Line` bezieht sich bei extrahierten Dokumenten auf die erzeugte Textebene,
-nicht auf eine PDF-Seite, Excel-Zelladresse oder sichtbare Office-Zeilennummer.
-Excel-Zellen einer Zeile werden mit ` = ` verbunden, damit benachbarte
-Schlüssel-/Wertzellen wie `password` und `geheim` erkannt werden können.
-Das kann zusätzliche Fehlalarme erzeugen. Mehrfach gemeldete Werte, etwa aus
-Shared Strings und Arbeitsblättern, sind möglich.
+`Line` bezieht sich bei `LineKind = Extracted` auf die erzeugte Textebene,
+nicht auf eine PDF-Seite oder sichtbare Office-Zeilennummer.
+
+Excel-Funde erhalten `LineKind = Cell`, die tatsächliche Excel-Zeilennummer
+in `Line` und eine Adresse wie `D20` oder `AA7:AB7` in `Cell`.
+Bei über Excel gelesenen XLS/XLT/XLSB-Dateien steht außerdem der Blattname
+in `Sheet`. Bei Office-XML bleibt dieser derzeit leer; stattdessen nennt
+der Fundpfad den konkreten Arbeitsblatt-XML-Teil.
+
+Nichtleere Zellen werden einzeln geprüft. Zusätzlich werden nur direkt
+benachbarte, nichtleere Schlüssel-/Wertzellen ausgewertet, wenn die linke
+Zelle ausschließlich einen bekannten Credential-Schlüssel enthält
+(optional mit Anführungszeichen und `:`/`=`). Der vollständige rechte Zellwert
+bleibt erhalten. Leere Zwischenzellen werden nicht mit künstlichen `=`
+überbrückt. Mehrfachmeldungen aus verschiedenen Detektoren bzw. Shared
+Strings und Arbeitsblättern bleiben möglich. Nicht lesbare Excel-Dateien
+oder ungültige Extraktionsmetadaten bleiben ausdrücklich ungeprüft bzw.
+fehlerhaft; nicht ausgewertete Kommentare, Zeichnungsobjekte oder andere
+Blatttypen werden als Einschränkung ausgewiesen.
 
 ### Hinweise zu älteren Office-Dateien
 

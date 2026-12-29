@@ -28,6 +28,7 @@ $document = $null
 $ownsApplication = $false
 $written = 0L
 $previousUpdateLinks = $null
+$emptyWorkbook = $false
 
 function Write-OfficeText {
     param([string]$Text)
@@ -100,7 +101,12 @@ try {
             $document = $application.Workbooks.Open(
                 $Path, 0, $true, 5, $password, $password, $true
             )
+            $hasCellContent = $false
+            $hasOtherContent = $document.Sheets.Count -ne $document.Worksheets.Count
             foreach ($sheet in $document.Worksheets) {
+                if ($sheet.Shapes.Count -gt 0 -or $sheet.Comments.Count -gt 0) {
+                    $hasOtherContent = $true
+                }
                 $range = $sheet.UsedRange
                 if ($range.CountLarge -gt 1000000) {
                     throw [System.IO.InvalidDataException]::new('Excel-Zelllimit ueberschritten.')
@@ -108,14 +114,41 @@ try {
                 $values = $range.Formula
                 if ($values -is [array]) {
                     for ($row = $values.GetLowerBound(0); $row -le $values.GetUpperBound(0); $row++) {
-                        $cells = for ($column = $values.GetLowerBound(1); $column -le $values.GetUpperBound(1); $column++) {
-                            [string]$values[$row, $column]
+                        $cells = @(
+                          for ($column = $values.GetLowerBound(1); $column -le $values.GetUpperBound(1); $column++) {
+                            $cellValue = [string]$values[$row, $column]
+                            if ([string]::IsNullOrWhiteSpace($cellValue)) { continue }
+                            $hasCellContent = $true
+                            [pscustomobject]@{
+                                Column = [int]$range.Column + $column - $values.GetLowerBound(1)
+                                Text = $cellValue
+                            }
+                          }
+                        )
+                        if ($cells.Count -gt 0) {
+                            $record = [pscustomobject]@{
+                                Kind = 'Row'; Sheet = $sheet.Name
+                                Row = [int]$range.Row + $row - $values.GetLowerBound(0); Cells = $cells
+                            }
+                            Write-OfficeText ($record | ConvertTo-Json -Compress -Depth 4)
                         }
-                        Write-OfficeText ($cells -join ' = ')
                     }
                 }
-                else { Write-OfficeText ([string]$values) }
+                else {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$values)) {
+                        $hasCellContent = $true
+                        $record = [pscustomobject]@{
+                            Kind = 'Row'; Sheet = $sheet.Name; Row = [int]$range.Row
+                            Cells = @([pscustomobject]@{ Column = [int]$range.Column; Text = [string]$values })
+                        }
+                        Write-OfficeText ($record | ConvertTo-Json -Compress -Depth 4)
+                    }
+                }
             }
+            if ($hasOtherContent) {
+                Write-OfficeText '{"Kind":"Unscanned"}'
+            }
+            $emptyWorkbook = $document.Worksheets.Count -gt 0 -and -not $hasCellContent -and -not $hasOtherContent
         }
         'PowerPoint' {
             $application.DisplayAlerts = 1
@@ -153,3 +186,6 @@ finally {
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }
+
+# The caller accepts this status only for successfully read, empty Excel workbooks.
+if ($emptyWorkbook) { exit 3 }

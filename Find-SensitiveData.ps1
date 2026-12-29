@@ -29,6 +29,16 @@ param(
 
     [switch]$IncludeEmailAddresses,
 
+    [ValidateNotNull()]
+    [hashtable[]]$IgnoreRules = @(@{
+        Id = 'uft-rts-userinfo-password'
+        FileName = 'default.cfg'
+        Type = 'Credential-Zuweisung'
+        Section = 'RtsUserInfo'
+        Key = 'Password'
+        Reason = 'Geprueftes UFT-Laufzeitmetadatum'
+    }),
+
     [ValidateRange(1, 2048)]
     [int]$MaxFileSizeMB = 20,
 
@@ -57,13 +67,15 @@ if ($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
     throw 'Das Startverzeichnis darf kein symbolischer Link oder Junction sein.'
 }
 
+$credentialKeys = 'password|passwd|pwd|passphrase|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|username|user[_-]?id'
 $assignmentPattern = @'
 (?ix)
 (?<![\w-])
-["']?(?:password|passwd|pwd|passphrase|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|username|user[_-]?id)["']?
+["']?(?<key>CREDENTIAL_KEYS)["']?
 \s*[:=]\s*
 (?:"(?<value>[^"\r\n]+)"|'(?<value>[^'\r\n]+)'|(?<value>[^\s;,\#<>"'`]+))
 '@
+$assignmentPattern = $assignmentPattern.Replace('CREDENTIAL_KEYS', $credentialKeys)
 $xmlPattern = @'
 (?ix)
 <(?<tag>(?:[\w.-]+:)?(?:password|passwd|pwd|passphrase|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|token|username))
@@ -74,7 +86,7 @@ $rules = @(
     @{ Type = 'XML-Credential'; Pattern = $xmlPattern },
     @{
         Type = 'Authorization-Header'
-        Pattern = '(?i)\b(?:Bearer|Basic)\s+(?<value>[A-Za-z0-9._~+/\x2d]+=*)'
+        Pattern = '(?i)(?<![\w-])(?:Proxy-)?Authorization["'']?\s*[:=]\s*["'']?(?:Bearer|Basic)[ \t]+(?<value>[A-Za-z0-9._~+/\x2d]+=*)'
     },
     @{
         Type = 'Privater Schluessel'
@@ -107,9 +119,53 @@ foreach ($rule in $rules) {
     )
 }
 
+$validatedIgnoreRules = [System.Collections.Generic.List[hashtable]]::new()
+$ignoreIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($ignoreRule in $IgnoreRules) {
+    if ($null -eq $ignoreRule) { throw 'IgnoreRules darf keine leeren Eintraege enthalten.' }
+    foreach ($field in $ignoreRule.Keys) {
+        if ($field -notin @('Id', 'FileName', 'Type', 'Reason', 'Section', 'Key', 'Line', 'Path')) {
+            throw 'IgnoreRules enthaelt ein unbekanntes Feld.'
+        }
+        if ($field -ne 'Line' -and ($ignoreRule[$field] -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($ignoreRule[$field]))) {
+            throw "IgnoreRules: $field muss eine nicht leere Zeichenfolge sein."
+        }
+    }
+    foreach ($field in @('Id', 'FileName', 'Type', 'Reason')) {
+        if (-not $ignoreRule.ContainsKey($field)) { throw "IgnoreRules: Pflichtfeld $field fehlt." }
+    }
+    if (-not $ignoreIds.Add($ignoreRule.Id)) { throw 'IgnoreRules enthaelt doppelte Ids.' }
+    if ($ignoreRule.FileName -match '[\\/*!?\[\]\x00-\x1F]' -or $ignoreRule.Type -notin $rules.Type) {
+        throw 'IgnoreRules: FileName muss ein literaler Dateiname und Type ein aktivierter Fundtyp sein.'
+    }
+    if (-not ($ignoreRule.ContainsKey('Section') -or $ignoreRule.ContainsKey('Key') -or
+        $ignoreRule.ContainsKey('Line') -or $ignoreRule.ContainsKey('Path'))) {
+        throw 'IgnoreRules muss zusaetzlich durch Section, Key, Line oder Path eingegrenzt sein.'
+    }
+    $validated = $ignoreRule.Clone()
+    if ($ignoreRule.ContainsKey('Line')) {
+        $ignoreLine = 0
+        if (-not [int]::TryParse([string]$ignoreRule.Line, [ref]$ignoreLine) -or $ignoreLine -lt 1) {
+            throw 'IgnoreRules: Line muss eine positive ganze Zahl sein.'
+        }
+        $validated.Line = $ignoreLine
+    }
+    if ($ignoreRule.ContainsKey('Path')) {
+        $validated.PathMatcher = [System.Management.Automation.WildcardPattern]::new(
+            $ignoreRule.Path.Replace('/', '\'), [System.Management.Automation.WildcardOptions]::IgnoreCase
+        )
+    }
+    $validatedIgnoreRules.Add($validated)
+}
+$spreadsheetKey = [regex]::new(
+    ('(?i)^\s*["'']?(?<key>' + $credentialKeys + ')["'']?\s*[:=]?\s*$'),
+    [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(2)
+)
+
 Add-Type -AssemblyName System.IO.Compression
 $maxBytes = [long]$MaxFileSizeMB * 1MB
-$stats = @{ Scanned = 0; Skipped = 0; Findings = 0 }
+$stats = @{ Scanned = 0; Skipped = 0; Findings = 0; EmptyWorkbooks = 0; Ignored = 0 }
 $files = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
 $progressClock = [System.Diagnostics.Stopwatch]::StartNew()
 $progress = @{ Collecting = $true; Processed = 0; LastUpdate = -200L }
@@ -127,6 +183,7 @@ $reportWriters = @{ Text = $null; Csv = $null }
 $reportBuffer = [System.Collections.Generic.List[object]]::new()
 $reportLastFlush = 0L
 $csvOptions = @{ UseCulture = $true }
+$findingColumns = @('Path', 'Line', 'Type', 'Value', 'Context', 'LineKind', 'Sheet', 'Cell')
 if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions.NoTypeInformation = $true }
 $strictUtf8 = [System.Text.UTF8Encoding]::new($true, $true)
 $officeExtensions = @('.docx', '.docm', '.dotx', '.dotm', '.xlsx', '.xlsm',
@@ -241,10 +298,9 @@ function Initialize-Reports {
         $encoding = [System.Text.UTF8Encoding]::new($true)
         $reportWriters.Text = [System.IO.StreamWriter]::new($reportPaths.Text, $false, $encoding)
         $reportWriters.Csv = [System.IO.StreamWriter]::new($reportPaths.Csv, $false, $encoding)
-        $schema = [pscustomobject][ordered]@{
-            Path = $null; Line = $null; Type = $null; Value = $null; Context = $null; LineKind = $null
-        }
-        $header = $schema | ConvertTo-Csv @csvOptions | Select-Object -First 1
+        $schema = [ordered]@{}
+        foreach ($column in $findingColumns) { $schema[$column] = $null }
+        $header = [pscustomobject]$schema | ConvertTo-Csv @csvOptions | Select-Object -First 1
         $reportWriters.Csv.WriteLine($header)
         $reportWriters.Text.WriteLine('Status: LAEUFT / UNVOLLSTAENDIG - Abschlussstatus siehe Zusammenfassung am Ende.')
         $reportWriters.Text.WriteLine("Suchverzeichnis: $($root.FullName)")
@@ -266,12 +322,14 @@ function Set-ReportFailure {
 }
 
 function Write-ScanReport {
-    param($Finding, [switch]$Flush)
+    param($Finding, [switch]$Flush, [switch]$Ignored)
     if ($null -eq $reportPaths -or $reportFailed) { return }
     try {
         if ($null -ne $Finding) {
-            $reportBuffer.Add($Finding)
-            foreach ($line in (Get-FindingLines $Finding $stats.Findings)) {
+            $number = $stats.Findings
+            if ($Ignored) { $number = $stats.Ignored }
+            else { $reportBuffer.Add($Finding) }
+            foreach ($line in (Get-FindingLines $Finding $number -Ignored:$Ignored)) {
                 $reportWriters.Text.WriteLine($line)
             }
         }
@@ -281,7 +339,7 @@ function Write-ScanReport {
                 & {
                     foreach ($record in $reportBuffer) {
                         $row = [ordered]@{}
-                        foreach ($column in @('Path', 'Line', 'Type', 'Value', 'Context', 'LineKind')) {
+                        foreach ($column in $findingColumns) {
                             $value = $record.$column
                             if ($value -is [string] -and $value -match '^\s*[=+@-]') { $value = "'" + $value }
                             $row[$column] = $value
@@ -330,16 +388,26 @@ function Get-FindingContext {
 }
 
 function Get-FindingLines {
-    param($Finding, [int]$Number)
+    param($Finding, [int]$Number, [switch]$Ignored)
     ''
-    "[Fund $Number] Moegliche sensible Daten"
+    if ($Ignored) { "[Ignoriert $Number] Gepruefte Ausnahme" }
+    else { "[Fund $Number] Moegliche sensible Daten" }
     "Fundstelle: $($Finding.Path)"
-    if ($Finding.LineKind -eq 'Extracted') {
+    if ($Finding.LineKind -eq 'Cell') {
+        if ($Finding.Sheet) { "Blatt:      $($Finding.Sheet)" }
+        "Zelle(n):   $($Finding.Cell)"
+    }
+    elseif ($Finding.LineKind -eq 'Extracted') {
         "Extraktionszeile: $($Finding.Line) (keine Originalseite oder Zelladresse)"
     }
     else { "Zeile:      $($Finding.Line)" }
     "Typ:        $($Finding.Type)"
-    "Ausschnitt: $($Finding.Context)"
+    if ($Ignored) {
+        "Ignore-Regel: $($Finding.IgnoreRule)"
+        "Grund:        $($Finding.IgnoreReason)"
+        'Wert/Ausschnitt: nicht protokolliert (auch nicht mit ShowSecrets).'
+    }
+    else { "Ausschnitt: $($Finding.Context)" }
 }
 
 function Get-SummaryLines {
@@ -364,9 +432,11 @@ function Get-SummaryLines {
     "Nicht mehr bearbeitet:      $($files.Count - $fileCounts.Evaluated - $fileCounts.Partial - $fileCounts.Skipped - $fileCounts.Errors)"
     "Ausgeschlossene Ordner:     $($fileCounts.ExcludedDirectories)"
     "Ausgewertete Texteinheiten: $($stats.Scanned) (inklusive Dokument-/Archivteilen)"
+    "Leere Excel-Arbeitsmappen:   $($stats.EmptyWorkbooks) (inklusive Archivteilen)"
     ''
     "Dateien mit Fundstellen:    $($filesWithFindings.Count) (aeussere Dateien)"
     "Verdaechtige Fundstellen:   $($stats.Findings)"
+    "Ignorierte Fundstellen:     $($stats.Ignored) (Ignore-Regeln: $($validatedIgnoreRules.Count))"
     'Fundtypen:'
     if ($stats.Findings -eq 0) { '  Keine Fundstellen erkannt.' }
     foreach ($type in ($findingCounts.Keys | Sort-Object)) {
@@ -472,7 +542,10 @@ function Read-LimitedBytes {
 }
 
 function Invoke-LocalProgram {
-    param([string]$Program, [string[]]$ArgumentList, [long]$Limit = $maxBytes)
+    param(
+        [string]$Program, [string[]]$ArgumentList, [long]$Limit = $maxBytes,
+        [int[]]$SuccessExitCodes = @(0), [ref]$ExitCode
+    )
     $quoted = foreach ($argument in $ArgumentList) {
         '"' + [regex]::Replace(
             [regex]::Replace($argument, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
@@ -516,9 +589,10 @@ function Invoke-LocalProgram {
         if (-not $process.WaitForExit($remaining)) {
             throw [System.TimeoutException]::new('Konverter-Zeitlimit ueberschritten.')
         }
-        if ($process.ExitCode -ne 0) {
+        if ($process.ExitCode -notin $SuccessExitCodes) {
             throw [System.IO.InvalidDataException]::new("Konverter-Exitcode: $($process.ExitCode)")
         }
+        if ($null -ne $ExitCode) { $ExitCode.Value = $process.ExitCode }
         return ,$output.ToArray()
     }
     finally {
@@ -545,48 +619,231 @@ function Get-ScratchFile {
 }
 
 function Find-InText {
-    param([string]$Text, [string]$Source, [switch]$Extracted)
+    param([string]$Text, [string]$Source, [switch]$Extracted, [string]$Sheet, [string]$Cell, [int]$Row,
+        [hashtable]$IgnoreState)
     $reader = [System.IO.StringReader]::new($Text)
-    try { Find-InReader -Reader $reader -Source $Source -Extracted:$Extracted }
+    try { Find-InReader -Reader $reader -Source $Source -Extracted:$Extracted -Sheet $Sheet -Cell $Cell -Row $Row -IgnoreState $IgnoreState }
     finally { $reader.Dispose() }
 }
 
+function Add-Finding {
+    param([string]$Source, [int]$Line, [string]$Type, [string]$Value, [string]$Context,
+        [string]$LineKind, [string]$Sheet, [string]$Cell)
+    $stats.Findings++
+    if (-not $findingCounts.ContainsKey($Type)) { $findingCounts[$Type] = 0 }
+    $findingCounts[$Type]++
+    $finding = [pscustomobject][ordered]@{
+        Path = $Source
+        Line = $Line
+        Type = $Type
+        Value = $(if ($ShowSecrets) { $Value } else { '[MASKIERT]' })
+        Context = $Context
+        LineKind = $LineKind
+        Sheet = $Sheet
+        Cell = $Cell
+    }
+    if ($null -ne $currentFile) { [void]$filesWithFindings.Add($currentFile.Path) }
+    if ($null -ne $reportPaths) { Write-ScanReport -Finding $finding }
+    if ($AsObject) { $finding }
+    else { Write-Host ((Get-FindingLines $finding $stats.Findings) -join [Environment]::NewLine) }
+}
+
+function Get-MatchingIgnoreRule {
+    param([string]$Source, [string]$Type, [int]$Line, [string]$Key, [string]$Section, [switch]$IniAssignment)
+    $fileName = [regex]::Match($Source, '[^\\/!]+$').Value
+    foreach ($candidate in $validatedIgnoreRules) {
+        if ($candidate.FileName -ine $fileName -or $candidate.Type -ne $Type) { continue }
+        if ($candidate.ContainsKey('PathMatcher') -and -not $candidate.PathMatcher.IsMatch($Source.Replace('/', '\'))) { continue }
+        if ($candidate.ContainsKey('Line') -and $candidate.Line -ne $Line) { continue }
+        if ($candidate.ContainsKey('Key') -and $candidate.Key -ine $Key) { continue }
+        if ($candidate.ContainsKey('Section') -and (-not $IniAssignment -or $candidate.Section -ine $Section)) { continue }
+        return $candidate
+    }
+    return $null
+}
+
+function Write-IgnoredFinding {
+    param([string]$Source, [int]$Line, [string]$Type, [string]$LineKind,
+        [string]$Sheet, [string]$Cell, [hashtable]$IgnoreRule)
+    $stats.Ignored++
+    $audit = [pscustomobject]@{
+        Path = $Source; Line = $Line; Type = $Type; LineKind = $LineKind
+        Sheet = $Sheet; Cell = $Cell; IgnoreRule = $IgnoreRule.Id; IgnoreReason = $IgnoreRule.Reason
+    }
+    if ($null -ne $reportPaths) { Write-ScanReport -Finding $audit -Ignored }
+    Write-Verbose "Fundstelle ignoriert (Regel $($IgnoreRule.Id)): $Source, Zeile $Line"
+}
+
 function Find-InReader {
-    param([System.IO.TextReader]$Reader, [string]$Source, [switch]$Extracted)
+    param([System.IO.TextReader]$Reader, [string]$Source, [switch]$Extracted,
+        [string]$Sheet, [string]$Cell, [int]$Row, [hashtable]$IgnoreState)
     Write-ScanProgress -Source $Source
+    $lineMatches = [System.Collections.Generic.List[object]]::new()
+    $ignoredMatches = [System.Collections.Generic.List[object]]::new()
+    $section = ''
     $line = $Reader.ReadLine()
     if ($null -ne $currentFile) { $currentFile.HadText = $true }
     $lineNumber = 0
     while ($null -ne $line) {
+        $lineMatches.Clear()
+        $ignoredMatches.Clear()
         $lineNumber++
+        $findingLine = $lineNumber
+        $lineKind = 'Text'
+        if ($Extracted) { $lineKind = 'Extracted' }
+        if ($Cell) { $findingLine = $Row; $lineKind = 'Cell' }
+        if (-not $Extracted -and $line -match '^\s*\[') {
+            $sectionMatch = [regex]::Match($line, '^\s*\[(?<section>[^\]\r\n]+)\]\s*(?:[;#].*)?$')
+            $section = $sectionMatch.Groups['section'].Value.Trim()
+        }
         if ($lineNumber % 256 -eq 0) {
             Write-ScanProgress -Source $Source
             if ($null -ne $reportPaths) { Write-ScanReport }
         }
         foreach ($rule in $rules) {
             foreach ($match in $rule.Regex.Matches($line)) {
-                $stats.Findings++
-                if (-not $findingCounts.ContainsKey($rule.Type)) { $findingCounts[$rule.Type] = 0 }
-                $findingCounts[$rule.Type]++
-                $value = '[MASKIERT]'
-                if ($ShowSecrets) { $value = $match.Groups['value'].Value }
-                $finding = [pscustomobject][ordered]@{
-                    Path = $Source
-                    Line = $lineNumber
-                    Type = $rule.Type
-                    Value = $value
-                    Context = Get-FindingContext -Line $line -Match $match -Type $rule.Type
-                    LineKind = $(if ($Extracted) { 'Extracted' } else { 'Text' })
-                }
-                if ($null -ne $currentFile) { [void]$filesWithFindings.Add($currentFile.Path) }
-                if ($null -ne $reportPaths) { Write-ScanReport -Finding $finding }
-                if ($AsObject) { $finding }
-                else { Write-Host ((Get-FindingLines $finding $stats.Findings) -join [Environment]::NewLine) }
+                $iniAssignment = -not $Extracted -and $line.Substring(0, $match.Index).Trim().Length -eq 0 -and
+                    $match.Value -match '^[^:=]+='
+                $ignoredBy = Get-MatchingIgnoreRule -Source $Source -Type $rule.Type -Line $findingLine `
+                    -Key $match.Groups['key'].Value -Section $section -IniAssignment:$iniAssignment
+                $entry = [pscustomobject]@{ Rule = $rule; Match = $match; IgnoreRule = $ignoredBy }
+                $lineMatches.Add($entry)
+                if ($null -ne $ignoredBy) { $ignoredMatches.Add($entry) }
             }
+        }
+        $safeLine = $line
+        foreach ($ignored in $ignoredMatches) {
+            $value = $ignored.Match.Groups['value']
+            foreach ($entry in $lineMatches) {
+                $otherValue = $entry.Match.Groups['value']
+                if ($otherValue.Index -lt $value.Index + $value.Length -and
+                    $otherValue.Index + $otherValue.Length -gt $value.Index) {
+                    $entry.IgnoreRule = $ignored.IgnoreRule
+                }
+            }
+            if ($ShowSecrets) {
+                $safeLine = $safeLine.Remove($value.Index, $value.Length).Insert(
+                    $value.Index, [string]::new([char]'*', $value.Length)
+                )
+            }
+        }
+        foreach ($entry in $lineMatches) {
+            if ($null -ne $entry.IgnoreRule) {
+                if ($null -ne $IgnoreState) { $IgnoreState.Rule = $entry.IgnoreRule }
+                Write-IgnoredFinding -Source $Source -Line $findingLine -Type $entry.Rule.Type `
+                    -LineKind $lineKind -Sheet $Sheet -Cell $Cell -IgnoreRule $entry.IgnoreRule
+                continue
+            }
+            $context = Get-FindingContext -Line $safeLine -Match $entry.Match -Type $entry.Rule.Type
+            Add-Finding -Source $Source -Line $findingLine -Type $entry.Rule.Type -Value $entry.Match.Groups['value'].Value `
+                -Context $context -LineKind $lineKind -Sheet $Sheet -Cell $Cell
         }
         $line = $Reader.ReadLine()
     }
     $stats.Scanned++
+}
+
+function Get-CellAddress {
+    param([int]$Row, [int]$Column)
+    $letters = ''
+    while ($Column -gt 0) {
+        $Column--
+        $letters = [string][char](65 + $Column % 26) + $letters
+        $Column = [int][Math]::Floor($Column / 26.0)
+    }
+    return "$letters$Row"
+}
+
+function Find-InSpreadsheetRow {
+    param([object[]]$Cells, [string]$Source, [string]$Sheet, [int]$Row)
+    if ($Cells.Count -eq 0) { Find-InText -Text '' -Source $Source -Extracted; return }
+    $pairs = [System.Collections.Generic.List[object]]::new()
+    $ignoredCells = @{}
+    for ($i = 1; $i -lt $Cells.Count; $i++) {
+        $left = $Cells[$i - 1]
+        $right = $Cells[$i]
+        if ($right.Column -ne $left.Column + 1 -or [string]::IsNullOrWhiteSpace($right.Text)) { continue }
+        $keyMatch = $spreadsheetKey.Match($left.Text)
+        if (-not $keyMatch.Success) { continue }
+        $key = $keyMatch.Groups['key'].Value
+        $ignore = Get-MatchingIgnoreRule -Source $Source -Type 'Credential-Zuweisung' -Line $Row -Key $key
+        $pairs.Add([pscustomobject]@{ Left = $left; Right = $right; Key = $key; IgnoreRule = $ignore })
+        if ($null -ne $ignore) { $ignoredCells[$right.Column] = $ignore }
+    }
+    foreach ($cellData in $Cells) {
+        if ($ignoredCells.ContainsKey($cellData.Column)) { continue }
+        $address = Get-CellAddress -Row $Row -Column $cellData.Column
+        $ignoreState = @{ Rule = $null }
+        Find-InText -Text $cellData.Text -Source $Source -Extracted -Sheet $Sheet -Cell $address -Row $Row -IgnoreState $ignoreState
+        if ($null -ne $ignoreState.Rule) { $ignoredCells[$cellData.Column] = $ignoreState.Rule }
+    }
+    foreach ($pair in $pairs) {
+        $left = $pair.Left
+        $right = $pair.Right
+        $key = $pair.Key
+        if ($ignoredCells.ContainsKey($left.Column)) { $key = '*' * $key.Length }
+        $pairText = $key + ' = ' + $right.Text
+        $pairMatch = [regex]::Match($pairText, '\A[^=]+ = (?<value>[\s\S]+)\z')
+        $address = (Get-CellAddress -Row $Row -Column $left.Column) + ':' +
+            (Get-CellAddress -Row $Row -Column $right.Column)
+        $ignore = $pair.IgnoreRule
+        if ($null -eq $ignore -and $ignoredCells.ContainsKey($right.Column)) { $ignore = $ignoredCells[$right.Column] }
+        if ($null -ne $ignore) {
+            Write-IgnoredFinding -Source $Source -Line $Row -Type 'Credential-Zuweisung' -LineKind 'Cell' `
+                -Sheet $Sheet -Cell $address -IgnoreRule $ignore
+            continue
+        }
+        $context = Get-FindingContext -Line $pairText -Match $pairMatch -Type 'Credential-Zuweisung'
+        Add-Finding -Source $Source -Line $Row -Type 'Credential-Zuweisung' -Value $right.Text `
+            -Context $context -LineKind 'Cell' -Sheet $Sheet -Cell $address
+    }
+}
+
+function Find-InExcelText {
+    param([string]$Text, [string]$Source)
+    $reader = [System.IO.StringReader]::new($Text)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            try { $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
+            catch [System.ArgumentException], [System.Management.Automation.RuntimeException] {
+                throw [System.IO.InvalidDataException]::new('Ungueltige Excel-Metadaten.')
+            }
+            if ($null -eq $record -or 'Kind' -notin $record.PSObject.Properties.Name) {
+                throw [System.IO.InvalidDataException]::new('Excel-Metadaten ohne Datensatztyp.')
+            }
+            if ($record.Kind -eq 'Unscanned') {
+                Write-Skipped $Source 'Excel-Kommentare, Zeichnungsobjekte oder andere Blatttypen nicht ausgewertet'
+                continue
+            }
+            $row = 0
+            if ($record.Kind -ne 'Row' -or
+                @('Sheet', 'Row', 'Cells' | Where-Object { $_ -notin $record.PSObject.Properties.Name }).Count -gt 0) {
+                throw [System.IO.InvalidDataException]::new('Unvollstaendige Excel-Zellmetadaten.')
+            }
+            if ($record.Sheet -isnot [string] -or [string]::IsNullOrWhiteSpace($record.Sheet) -or
+                -not [int]::TryParse([string]$record.Row, [ref]$row) -or $row -lt 1 -or $row -gt 1048576 -or
+                $record.Cells -isnot [array] -or $record.Cells.Count -lt 1) {
+                throw [System.IO.InvalidDataException]::new('Ungueltige Excel-Zellmetadaten.')
+            }
+            $previousColumn = 0
+            foreach ($cellData in $record.Cells) {
+                $column = 0
+                if ($null -eq $cellData -or
+                    @('Column', 'Text' | Where-Object { $_ -notin $cellData.PSObject.Properties.Name }).Count -gt 0) {
+                    throw [System.IO.InvalidDataException]::new('Unvollstaendige Excel-Zelle.')
+                }
+                if (-not [int]::TryParse([string]$cellData.Column, [ref]$column) -or
+                    $column -le $previousColumn -or $column -gt 16384 -or $cellData.Text -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($cellData.Text)) {
+                    throw [System.IO.InvalidDataException]::new('Ungueltige Excel-Zelle.')
+                }
+                $previousColumn = $column
+                $cellData.Column = $column
+            }
+            Find-InSpreadsheetRow -Cells $record.Cells -Source $Source -Sheet $record.Sheet -Row $row
+        }
+    }
+    finally { $reader.Dispose() }
 }
 
 function Get-TextEncoding {
@@ -719,23 +976,56 @@ function Find-InOfficeXml {
     $lines = [System.Collections.Generic.List[string]]::new()
     $rows = $xml.SelectNodes('//*[local-name()="sheetData"]/*[local-name()="row"]')
     if ($rows.Count -gt 0) {
+        $rowNumber = 0
         foreach ($row in $rows) {
-            $cells = foreach ($cell in $row.SelectNodes('./*[local-name()="c"]')) {
+            $rowNumber++
+            $rowReference = $row.GetAttribute('r')
+            if (-not $rowReference) {
+                $addressedCell = $row.SelectSingleNode('./*[local-name()="c"][@r]')
+                if ($null -ne $addressedCell) {
+                    $rowReference = [regex]::Match($addressedCell.GetAttribute('r'), '^[A-Z]{1,3}([1-9]\d*)$').Groups[1].Value
+                }
+            }
+            if ($rowReference -and (-not [int]::TryParse($rowReference, [ref]$rowNumber) -or
+                $rowNumber -lt 1 -or $rowNumber -gt 1048576)) {
+                throw [System.IO.InvalidDataException]::new('Ungueltige Excel-Zeilennummer.')
+            }
+            $columnNumber = 0
+            $cells = @(
+              foreach ($cell in $row.SelectNodes('./*[local-name()="c"]')) {
+                $columnNumber++
+                if ($cell.HasAttribute('r')) {
+                    $reference = [regex]::Match($cell.GetAttribute('r'), '^([A-Z]{1,3})([1-9]\d*)$')
+                    if (-not $reference.Success -or $reference.Groups[2].Value -ne [string]$rowNumber) {
+                        throw [System.IO.InvalidDataException]::new('Ungueltige Excel-Zelladresse.')
+                    }
+                    $columnNumber = 0
+                    foreach ($letter in $reference.Groups[1].Value.ToCharArray()) {
+                        $columnNumber = $columnNumber * 26 + [int]$letter - 64
+                    }
+                }
+                if ($columnNumber -gt 16384) { throw [System.IO.InvalidDataException]::new('Excel-Spaltenlimit ueberschritten.') }
                 $value = $cell.SelectSingleNode('./*[local-name()="v"]')
                 $formula = $cell.SelectSingleNode('./*[local-name()="f"]')
+                $cellText = ''
                 if ($cell.GetAttribute('t') -eq 's' -and $null -ne $value) {
                     $index = 0
                     if (-not [int]::TryParse($value.InnerText, [ref]$index) -or
                         $index -lt 0 -or $index -ge $SharedStrings.Count) {
                         throw [System.IO.InvalidDataException]::new('Ungueltige Shared-String-Referenz.')
                     }
-                    $SharedStrings[$index]
+                    $cellText = $SharedStrings[$index]
                 }
-                elseif ($null -ne $formula) { $formula.InnerText }
-                else { $cell.InnerText }
-            }
-            $lines.Add(($cells -join ' = '))
+                elseif ($null -ne $formula) { $cellText = $formula.InnerText }
+                else { $cellText = $cell.InnerText }
+                if (-not [string]::IsNullOrWhiteSpace($cellText)) {
+                    [pscustomobject]@{ Column = $columnNumber; Text = $cellText }
+                }
+              }
+            )
+            Find-InSpreadsheetRow -Cells $cells -Source $Source -Row $rowNumber
         }
+        return
     }
     else {
         $paragraphs = $xml.SelectNodes('//*[local-name()="p"]')
@@ -960,10 +1250,18 @@ function Invoke-ScanContent {
                     if ($isLegacy) {
                         $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
                         $worker = Join-Path $PSScriptRoot 'Read-LegacyOffice.ps1'
+                        $officeExitCode = 0
+                        $successExitCodes = @(0)
+                        if ($kind -eq 'Excel') { $successExitCodes = @(0, 3) }
                         $text = Invoke-LocalProgram $powershell @(
                             '-NoProfile', '-NonInteractive', '-STA', '-File', $worker,
                             '-Path', $LocalFile, '-Kind', $kind, '-MaxCharacters', "$maxBytes"
-                        )
+                        ) -SuccessExitCodes $successExitCodes -ExitCode ([ref]$officeExitCode)
+                        if ($kind -eq 'Excel' -and $officeExitCode -eq 3) {
+                            $stats.EmptyWorkbooks++
+                            Find-InText -Text '' -Source $Source -Extracted
+                            return
+                        }
                     }
                     else {
                         $password = [guid]::NewGuid().ToString('N')
@@ -975,6 +1273,7 @@ function Invoke-ScanContent {
                     if ([string]::IsNullOrWhiteSpace($decoded)) {
                         Write-Skipped $Source 'Kein Text extrahiert; Inhalt nicht pruefbar (gegebenenfalls OCR noetig)'
                     }
+                    elseif ($isLegacy -and $kind -eq 'Excel') { Find-InExcelText -Text $decoded -Source $Source }
                     else { Find-InText -Text $decoded -Source $Source -Extracted }
                 }
             }
